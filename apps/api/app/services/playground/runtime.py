@@ -178,11 +178,55 @@ def ensure_ready(
         return lease
 
 
-def _emit(emit_fn: Callable[..., None], run_id: str, message: str) -> None:
+def _emit(
+    emit_fn: Callable[..., None] | None, run_id: str, message: str, agent: str = "sub-agent-4"
+) -> None:
+    if emit_fn is None:
+        return
     try:
-        emit_fn(run_id, "sub-agent-4", "MESSAGE", message)
+        emit_fn(run_id, agent, "MESSAGE", message)
     except Exception:  # noqa: BLE001, S110
         pass
+
+
+def planning_instance(run_id: str | None, emit_fn: Callable[..., None] | None = None) -> str | None:
+    """Instance SA-3 should read target files from, or None to use the static baseline.
+
+    In ephemeral mode a run that already has a playground (automatic pipelines claim one at
+    trigger time) is planned against that playground: it is pristine and it is exactly the
+    machine the fix will run on, so plan and fix see the same bytes. Runs without one (HITL
+    pre-approval takes its playground only at the first approval) keep the static baseline.
+    Never creates a playground.
+    """
+    if not run_id or not enabled():
+        return None
+    svc = get_service()
+    if svc.get_lease(run_id) is None:
+        return None
+    with _run_lock(run_id):
+        lease = svc.get_lease(run_id)
+        if lease is None:
+            return None
+        if lease["status"] != "ready":
+            _emit(
+                emit_fn,
+                run_id,
+                "🧪 Waiting for this run's playground to plan against it…",
+                agent="sub-agent-3",
+            )
+            try:
+                lease = svc.wait_ready(run_id)
+            except Exception as e:
+                _emit(
+                    emit_fn,
+                    run_id,
+                    f"⚠ Playground not ready for planning ({e}); planning "
+                    "continues without the live file.",
+                    agent="sub-agent-3",
+                )
+                raise
+        svc.touch(run_id)
+        return lease.get("instance_id")
 
 
 def touch(run_id: str) -> None:

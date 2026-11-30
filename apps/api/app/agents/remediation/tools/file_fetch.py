@@ -95,6 +95,11 @@ def fetch_file(
     if not file_path.startswith("/"):
         raise RuntimeError(f"file_fetch refused: path must be absolute — got {file_path!r}")
 
+    if not target_instance_id:
+        # Ephemeral mode: plan against the run's own playground (no-op in static mode).
+        from ....services.playground import runtime as _playground  # noqa: PLC0415
+
+        target_instance_id = _playground.planning_instance(run_id, emit_fn)
     instance_id = target_instance_id or settings.fixer_env2_instance_id
     if not instance_id:
         raise RuntimeError(

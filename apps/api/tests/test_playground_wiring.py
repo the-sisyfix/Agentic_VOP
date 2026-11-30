@@ -266,6 +266,66 @@ def test_single_fix_endpoint_releases_its_playground_after_the_fix(pg):
     assert ran == [1] and fdb.rows[0]["status"] == "released"
 
 
+# ------------------------------------------------------------ planning (SA-3 reads)
+def test_planning_uses_the_runs_playground_after_it_is_ready(pg):
+    svc, fdb, prov = pg
+    svc.acquire("run-1", labs=["appsec"])
+    seen, emit = _emit_sink()
+
+    instance = runtime.planning_instance("run-1", emit)
+
+    assert instance == fdb.rows[0]["instance_id"] and fdb.rows[0]["status"] == "ready"
+    assert any("plan against" in m for m in seen)
+
+
+def test_planning_without_a_playground_keeps_the_static_baseline_and_creates_nothing(pg):
+    svc, fdb, prov = pg
+    assert runtime.planning_instance("hitl-run", None) is None
+    assert fdb.rows == [] and prov.launched == []
+
+
+def test_planning_is_a_noop_in_static_mode(pg, monkeypatch):
+    svc, *_ = pg
+    svc.acquire("run-1", labs=[])
+    monkeypatch.setattr(runtime, "config", lambda: PlaygroundConfig(mode=MODE_STATIC))
+    assert runtime.planning_instance("run-1", None) is None
+
+
+def test_planning_reports_a_playground_that_never_gets_ready(pg):
+    svc, fdb, prov = pg
+    svc.acquire("run-1", labs=["appsec"])
+    prov.script_results = [("Failed", "", "probe failed")]
+    seen, emit = _emit_sink()
+
+    with pytest.raises(PlaygroundError):
+        runtime.planning_instance("run-1", emit)
+    assert any("not ready for planning" in m for m in seen)
+
+
+def test_fetch_file_reads_from_the_playground_instance(pg, monkeypatch):
+    from app.agents.remediation.tools import file_fetch
+    from app.agents.remediation.tools.budget import AgentBudget
+
+    svc, fdb, _ = pg
+    svc.acquire("run-1", labs=["appsec"])
+    sent = {}
+
+    class Ssm:
+        def send_command(self, InstanceIds, **_k):  # noqa: N803
+            sent["instance"] = InstanceIds[0]
+            raise RuntimeError("stop here")
+
+    monkeypatch.setattr(file_fetch.boto3, "client", lambda *a, **k: Ssm())
+    with pytest.raises(RuntimeError, match="stop here"):
+        file_fetch.fetch_file(
+            "/opt/vuln-labs/appsec-lab/auth.py",
+            AgentBudget(max_calls=3, max_cost_usd=1),
+            run_id="run-1",
+            emit_fn=lambda *a, **k: None,
+        )
+    assert sent["instance"] == fdb.rows[0]["instance_id"]
+
+
 # ----------------------------------------------------------------- target resolution
 def _patch_source(monkeypatch, source, registry=None):
     monkeypatch.setattr(orchestrator, "_source_for_package", lambda sb, pid: source)
