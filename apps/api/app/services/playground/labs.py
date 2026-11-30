@@ -50,6 +50,25 @@ def labs_for_scanners(scanners: list[str]) -> tuple[list[str], list[str]]:
     return labs, unsupported
 
 
+def translate_prefix(obj, old: str, new: str):
+    """Return `obj` with every string's `old` replaced by `new`, recursively.
+
+    SA-3 plans against the baseline instance, so its steps name real resources with the
+    baseline's lab prefix (for example `cspm-lab-vop-vuln-lab-env3-bucket`). A playground
+    renders the same lab with its own per-lease prefix, so the steps are translated before
+    they run. Strings without `old` are untouched, and `obj` itself is never modified.
+    """
+    if not old or not new or old == new:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(old, new)
+    if isinstance(obj, list):
+        return [translate_prefix(v, old, new) for v in obj]
+    if isinstance(obj, dict):
+        return {k: translate_prefix(v, old, new) for k, v in obj.items()}
+    return obj
+
+
 def is_host_os_scanner(source: str | None) -> bool:
     s = (source or "").lower()
     return any(h in s for h in _HOST_OS)

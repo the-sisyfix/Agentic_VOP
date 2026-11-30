@@ -260,6 +260,13 @@ def run_fixer(
     """
     cfg = config or load_config_from_settings()
 
+    # Which instance this fix runs on. Static mode: the configured instance (or the scanner's
+    # dedicated one), as always. Ephemeral mode: the run's own playground, created or waited
+    # for here, so the lease key below is per playground and runs never share an instance.
+    target_instance_id, lease_prefix = _resolve_fix_target(
+        sb, package_id, cfg, agent_run_id, emit_fn
+    )
+
     run_kwargs = dict(
         package_id=package_id,
         agent_run_id=agent_run_id,
@@ -267,6 +274,8 @@ def run_fixer(
         emit_fn=emit_fn,
         environment=environment,
         cfg=cfg,
+        target_instance_id=target_instance_id,
+        lease_prefix=lease_prefix,
     )
     if FixerConfig.allow_concurrent_runs:
         return _run_fixer_locked(**run_kwargs)
@@ -277,7 +286,6 @@ def run_fixer(
     # two users trigger pipelines together), only one holds the lease for a
     # given instance; the rest wait. Fixes bound for different instances
     # (prod's env2 vs dev's env3, or the AL2 OS target) don't block each other.
-    target_instance_id = _target_instance_for_package(sb, package_id, cfg)
 
     def _on_wait(holder: dict | None) -> None:
         emit_fn(
@@ -306,7 +314,14 @@ def run_fixer(
                     "MESSAGE",
                     f"✓ env2 lock released after {waited_s}s wait — dispatching now.",
                 )
-            return _run_fixer_locked(**run_kwargs)
+            try:
+                return _run_fixer_locked(**run_kwargs)
+            finally:
+                if lease_prefix:
+                    # Restart the playground's idle timer: this run just used it.
+                    from ...services.playground import runtime as _playground  # noqa: PLC0415
+
+                    _playground.touch(agent_run_id)
     except LeaseTimeout as e:
         holder = e.holder or {}
         raise RuntimeError(
@@ -328,7 +343,11 @@ def _resolve_target_instance_id(cfg: FixerConfig, source: str) -> str:
     rest use this backend's FIXER_ENV2_INSTANCE_ID (env2 on prod, env3 on
     dev). Returns "" when neither is configured.
     """
-    target_instance_id = cfg.env2_instance_id or ""
+    return _registry_target_instance(source) or cfg.env2_instance_id or ""
+
+
+def _registry_target_instance(source: str) -> str | None:
+    """The scanner's dedicated fix target from connection_registry.metadata, if it has one."""
     if source:
         try:
             from ...db import supabase_admin as _sb_pub_fn  # noqa: PLC0415
@@ -344,25 +363,58 @@ def _resolve_target_instance_id(cfg: FixerConfig, source: str) -> str:
             )
             reg_meta = (reg_row or {}).get("metadata") or {}
             if reg_meta.get("target_instance_id"):
-                target_instance_id = reg_meta["target_instance_id"]
+                return reg_meta["target_instance_id"]
         except Exception:  # noqa: BLE001, S110
             pass  # Fall through to default
-    return target_instance_id
+    return None
 
 
-def _target_instance_for_package(sb: Any, package_id: int, cfg: FixerConfig) -> str:
-    """Best-effort target lookup used to pick the lease before the run starts.
-
-    Missing rows fall back to the default instance; _run_fixer_locked does
-    the authoritative load and raises the real error.
-    """
+def _source_for_package(sb: Any, package_id: int) -> str:
+    """The scanner (issue.source) behind a package. Best-effort: "" when rows are missing;
+    _run_fixer_locked does the authoritative load and raises the real error."""
     try:
         pkg_row = _load_package(sb, package_id) or {}
         issue_row = _load_issue(sb, int(pkg_row["issue_id"])) if pkg_row else None
-        source = (issue_row or {}).get("source") or ""
+        return (issue_row or {}).get("source") or ""
     except Exception:  # noqa: BLE001
-        source = ""
-    return _resolve_target_instance_id(cfg, source)
+        return ""
+
+
+def _resolve_fix_target(
+    sb: Any, package_id: int, cfg: FixerConfig, agent_run_id: str, emit_fn
+) -> tuple[str, str | None]:
+    """Return (instance_id, lease_prefix) for this fix.
+
+    lease_prefix is set only when the instance is the run's ephemeral playground; it is the
+    prefix its lab resources were created with.
+    """
+    source = _source_for_package(sb, package_id)
+
+    from ...services.playground import runtime as playground  # noqa: PLC0415
+
+    if not playground.enabled():
+        return _resolve_target_instance_id(cfg, source), None
+
+    from ...services.playground.labs import is_host_os_scanner, resolve_fix_target  # noqa: PLC0415
+
+    registry_id = _registry_target_instance(source)
+    lease = None
+    if not registry_id and not is_host_os_scanner(source):
+        lease = playground.ensure_ready(
+            run_id=agent_run_id,
+            sb=sb,
+            fallback_scanners=[source] if source else [],
+            emit_fn=emit_fn,
+        )
+    instance_id = resolve_fix_target(
+        mode=playground.config().mode,
+        default_instance_id=cfg.env2_instance_id or "",
+        registry_instance_id=registry_id,
+        lease_instance_id=(lease or {}).get("instance_id"),
+        source=source,
+    )
+    on_lease = bool(lease) and instance_id == lease.get("instance_id")
+    return instance_id, (lease.get("name_prefix") if on_lease else None)
 
 
 def _run_fixer_locked(
@@ -373,6 +425,8 @@ def _run_fixer_locked(
     emit_fn,
     environment: str,
     cfg: FixerConfig,
+    target_instance_id: str,
+    lease_prefix: str | None = None,
 ) -> int:
     """Body of run_fixer — executed only while the env2 dispatch lease is held.
 
@@ -398,6 +452,14 @@ def _run_fixer_locked(
             f"out of range (only {len(pathways)} pathways)"
         )
     pathway = pathways[pathway_index]
+
+    if lease_prefix:
+        # SA-3 planned against the baseline instance, so its steps name lab resources with the
+        # baseline's prefix. This playground created the same lab under its own prefix.
+        from ...config import settings as _settings  # noqa: PLC0415
+        from ...services.playground.labs import translate_prefix  # noqa: PLC0415
+
+        pathway = translate_prefix(pathway, _settings.fixer_lab_name_prefix, lease_prefix)
 
     # 2. Load the issue (for IaC context — file_path / working_directory / etc.)
     issue_row = _load_issue(sb, issue_id)
@@ -488,7 +550,6 @@ def _run_fixer_locked(
     #    Falls back to the default FIXER_ENV2_INSTANCE_ID for scanners without
     #    a dedicated target (most cases).
     source = issue_row.get("source") or ""
-    target_instance_id = _resolve_target_instance_id(cfg, source)
 
     if not target_instance_id:
         raise RuntimeError(

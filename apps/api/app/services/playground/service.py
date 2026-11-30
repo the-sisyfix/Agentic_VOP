@@ -104,20 +104,28 @@ class PlaygroundService:
 
         ami_id = self.provider.resolve_ami()
         now = self._now()
-        lease = db.try_claim_slot(
-            self.sb,
-            run_id=run_id,
-            max_leases=self.cfg.max_leases,
-            fields={
-                "tenant_id": tenant_id,
-                "ami_id": ami_id,
-                "name_prefix": prefix_for_run(run_id),
-                "labs": ",".join(labs),
-                "cloud_applied": False,
-                "last_used_at": _iso(now),
-                "expires_at": _iso(now + timedelta(minutes=self.cfg.ttl_minutes)),
-            },
-        )
+        try:
+            lease = db.try_claim_slot(
+                self.sb,
+                run_id=run_id,
+                max_leases=self.cfg.max_leases,
+                fields={
+                    "tenant_id": tenant_id,
+                    "ami_id": ami_id,
+                    "name_prefix": prefix_for_run(run_id),
+                    "labs": ",".join(labs),
+                    "cloud_applied": False,
+                    "last_used_at": _iso(now),
+                    "expires_at": _iso(now + timedelta(minutes=self.cfg.ttl_minutes)),
+                },
+            )
+        except Exception:
+            # Two workers claimed for the same run at once: the owner_key unique constraint
+            # rejected the second. Use the first one's lease.
+            existing = db.get_active_for_run(self.sb, run_id)
+            if existing:
+                return existing
+            raise
         if lease is None:
             raise CapacityError(
                 f"all {self.cfg.max_leases} playground slots are in use; try again shortly"
@@ -158,6 +166,11 @@ class PlaygroundService:
             if "cspm" in (lease.get("labs") or "").split(","):
                 self._activate_cloud_lab(lease)
         except Exception as e:
+            # Another worker may have finished preparing this same lease while we failed
+            # (for example on the Terraform state lock). Then there is nothing to abandon.
+            current = db.get_by_id(self.sb, lease["id"])
+            if current and current["status"] == "ready":
+                return current
             self._abandon(lease, f"not ready: {e}")
             if isinstance(e, PlaygroundError):
                 raise
@@ -250,6 +263,15 @@ class PlaygroundService:
         lease = db.get_active_for_run(self.sb, run_id)
         if lease:
             db.update(self.sb, lease["id"], {"last_used_at": _iso(self._now())})
+
+    def get_lease(self, run_id: str) -> dict | None:
+        return db.get_active_for_run(self.sb, run_id)
+
+    def active_count(self) -> int:
+        return len(db.list_active(self.sb))
+
+    def active_leases(self) -> list[dict]:
+        return db.list_active(self.sb)
 
     def instance_for_run(self, run_id: str) -> str | None:
         lease = db.get_active_for_run(self.sb, run_id)

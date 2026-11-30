@@ -56,6 +56,21 @@ def get_by_id(sb: Any, lease_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def find_by_instance(sb: Any, instance_id: str) -> dict | None:
+    """The most recent lease that owned `instance_id`, in any status."""
+    rows = (
+        sb.table(TABLE)
+        .select("*")
+        .eq("instance_id", instance_id)
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+        .data
+        or []
+    )
+    return rows[0] if rows else None
+
+
 def list_active(sb: Any) -> list[dict]:
     return (
         sb.table(TABLE).select("*").in_("status", list(ACTIVE_STATUSES)).limit(500).execute().data

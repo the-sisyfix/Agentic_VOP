@@ -47,6 +47,7 @@ class _Q:
         self.filters = []
         self.payload = None
         self.ignore = False
+        self.order_by = None
 
     def select(self, *_a, **_k):
         return self
@@ -70,6 +71,10 @@ class _Q:
     def limit(self, _n):
         return self
 
+    def order(self, col, desc=False):
+        self.order_by = (col, desc)
+        return self
+
     def _match(self, row):
         for kind, col, val in self.filters:
             if kind == "eq" and row.get(col) != val:
@@ -81,7 +86,11 @@ class _Q:
     def execute(self):
         rows = self.fdb.rows
         if self.op == "select":
-            return _Resp([dict(r) for r in rows if self._match(r)])
+            out = [dict(r) for r in rows if self._match(r)]
+            if self.order_by:
+                col, desc = self.order_by
+                out.sort(key=lambda r: r.get(col) or "", reverse=desc)
+            return _Resp(out)
         if self.op == "update":
             hit = [r for r in rows if self._match(r)]
             for r in hit:

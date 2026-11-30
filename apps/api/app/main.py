@@ -108,6 +108,14 @@ async def _start_fix_run_reaper() -> None:
                     log.warning(
                         "fix_run_reaper %s sweep failed: %s: %s", schema, type(e).__name__, e
                     )
+            try:
+                from .services.playground import runtime as playground  # noqa: PLC0415
+
+                swept = await asyncio.to_thread(playground.sweep)
+                if swept and any(swept.values()):
+                    log.warning("playground sweep: %s", swept)
+            except Exception as e:  # noqa: BLE001
+                log.warning("playground sweep failed: %s: %s", type(e).__name__, e)
             await asyncio.sleep(_REAPER_INTERVAL_S)
 
     asyncio.create_task(_loop())
@@ -328,6 +336,8 @@ def trigger_demo_run(payload: TriggerEvent, background_tasks: BackgroundTasks) -
     """
     import uuid
 
+    _playground_check_trigger(payload.targets.scanners, needs_capacity=True)
+
     sb_pub = supabase_admin()
     sb_demo = supabase_admin_demo()
 
@@ -377,7 +387,9 @@ def trigger_demo_run(payload: TriggerEvent, background_tasks: BackgroundTasks) -
         run_master(real_run_id)  # blocks until real pipeline completes
         run_demo_master(demo_row["run_id"], real_run_id=real_run_id)
 
-    background_tasks.add_task(_run_real_then_demo)
+    background_tasks.add_task(
+        _playground_wrapped(demo_row["run_id"], payload.targets.scanners, _run_real_then_demo)
+    )
 
     return RunCreated(
         run_id=demo_row["run_id"],
@@ -397,6 +409,8 @@ def trigger_demo_hitl_run(payload: TriggerEvent, background_tasks: BackgroundTas
         page; approve triggers SA-4 for that package in the background.
     """
     import uuid
+
+    _playground_check_trigger(payload.targets.scanners, needs_capacity=False)
 
     sb_pub = supabase_admin()
     sb_demo = supabase_admin_demo()
@@ -477,6 +491,8 @@ def trigger_demo_hitl_review_run(
     """
     import uuid
 
+    _playground_check_trigger(payload.targets.scanners, needs_capacity=True)
+
     sb_pub = supabase_admin()
     sb_demo = supabase_admin_demo()
 
@@ -531,7 +547,11 @@ def trigger_demo_hitl_review_run(
             hitl_review=True,
         )
 
-    background_tasks.add_task(_run_real_then_demo_hitl_review)
+    background_tasks.add_task(
+        _playground_wrapped(
+            demo_row["run_id"], payload.targets.scanners, _run_real_then_demo_hitl_review
+        )
+    )
 
     return RunCreated(
         run_id=demo_row["run_id"],
@@ -558,6 +578,8 @@ def trigger_demo_hitl_verified_pr_run(
     Requires GITHUB_PAT + GITHUB_REPO env vars.
     """
     import uuid
+
+    _playground_check_trigger(payload.targets.scanners, needs_capacity=True)
 
     # Fail fast if GitHub isn't configured — better a clear 400 than a
     # runtime crash mid-pipeline.
@@ -629,7 +651,11 @@ def trigger_demo_hitl_verified_pr_run(
             hitl_git_review=True,
         )
 
-    background_tasks.add_task(_run_real_then_demo_verified_pr)
+    background_tasks.add_task(
+        _playground_wrapped(
+            demo_row["run_id"], payload.targets.scanners, _run_real_then_demo_verified_pr
+        )
+    )
 
     return RunCreated(
         run_id=demo_row["run_id"],
@@ -805,6 +831,109 @@ def _holds_env2_lease(fn):
     return wrapper
 
 
+# --- Ephemeral playground hooks (all no-ops unless PLAYGROUND_MODE=ephemeral) -----------------
+def _playground_check_trigger(scanners: list[str], *, needs_capacity: bool) -> None:
+    """Refuse a trigger that cannot get a playground, before any work is queued."""
+    from .services.playground import runtime as playground  # noqa: PLC0415
+
+    if not playground.enabled():
+        return
+    try:
+        playground.check_trigger(list(scanners or []), needs_capacity=needs_capacity)
+    except playground.TriggerRejected as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+
+
+def _playground_release_if_done(run_id: str | None) -> None:
+    """Release the run's playground once all its packages are finished (never raises)."""
+    try:
+        from .services.playground import runtime as playground  # noqa: PLC0415
+
+        if run_id and playground.enabled():
+            playground.release_if_run_done(run_id, supabase_admin_demo())
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def _playground_wrapped(run_id: str, scanners: list[str], body):
+    """Wrap a pipeline's background task: start the run's playground booting before ingestion,
+    and release it when the pipeline ends and every package is finished."""
+
+    def run() -> None:
+        try:
+            from .services.playground import runtime as playground  # noqa: PLC0415
+
+            if playground.enabled():
+                playground.begin_run(run_id, list(scanners or []))
+        except Exception:  # noqa: BLE001, S110
+            pass
+        try:
+            body()
+        finally:
+            _playground_release_if_done(run_id)
+
+    return run
+
+
+def _playground_after(run_id: str | None, body):
+    """Run a background task, then release the run's playground if everything is finished."""
+
+    def run() -> None:
+        try:
+            body()
+        finally:
+            _playground_release_if_done(run_id)
+
+    return run
+
+
+def _playground_release_for_package(pkg_id: int) -> None:
+    """After a package reaches a final state, release its run's playground if it was the last."""
+    try:
+        rows = (
+            supabase_admin_demo()
+            .table("remediation_packages")
+            .select("agent_run_id")
+            .eq("id", pkg_id)
+            .limit(1)
+            .execute()
+            .data
+        )
+        if rows:
+            _playground_release_if_done(rows[0].get("agent_run_id"))
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+
+def _playground_release_after(run_id: str, body):
+    """For the one-package /fix endpoint: its run id owns exactly one fix, so the playground
+    can go as soon as that fix finishes."""
+
+    def run() -> None:
+        try:
+            body()
+        finally:
+            try:
+                from .services.playground import runtime as playground  # noqa: PLC0415
+
+                if playground.enabled():
+                    playground.release_run(run_id)
+            except Exception:  # noqa: BLE001, S110
+                pass
+
+    return run
+
+
+def _playground_gone(instance_id: str | None) -> bool:
+    """True when `instance_id` was an ephemeral playground that has already been released."""
+    try:
+        from .services.playground import runtime as playground  # noqa: PLC0415
+
+        return bool(instance_id) and playground.instance_released(instance_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 @app.get("/admin/env2/status", response_model=Env2StatusResponse)
 def env2_status() -> Env2StatusResponse:
     """Return whether env2 is currently busy. UI polls this to enable/disable
@@ -923,6 +1052,14 @@ def env2_force_release() -> ForceReleaseResponse:
         _leases_client().table(LEASE_TABLE).delete().eq(
             "resource", env2_lease_resource(settings.fixer_env2_instance_id)
         ).execute()
+    except Exception:  # noqa: BLE001, S110
+        pass
+
+    try:
+        from .services.playground import runtime as playground  # noqa: PLC0415
+
+        if playground.enabled():
+            playground.release_all(force=True)
     except Exception:  # noqa: BLE001, S110
         pass
 
@@ -2290,7 +2427,7 @@ def approve_demo_remediation_package(
         except Exception:  # noqa: BLE001, S110
             pass  # sync failure — status visible via fix_runs table
 
-    background_tasks.add_task(_dispatch_fix)
+    background_tasks.add_task(_playground_after(agent_run_id, _dispatch_fix))
 
     return {
         "id": pkg_id,
@@ -2353,6 +2490,7 @@ def reject_demo_remediation_package(pkg_id: int, body: dict | None = None) -> di
         except Exception:  # noqa: BLE001, S110
             pass
 
+    _playground_release_if_done(agent_run_id)
     return {"id": pkg_id, "status": "rejected", "reason": reason, "rejected_by": rejected_by}
 
 
@@ -2447,6 +2585,7 @@ def review_approve_demo_package(pkg_id: int, body: ReviewDecisionBody | None = N
 
     # Cleanup the backup file via SSM — best-effort, non-blocking.
     _cleanup_backup_for_package(pkg_id, sb=sb, reviewed_by=reviewed_by)
+    _playground_release_for_package(pkg_id)
 
     return {
         "id": pkg_id,
@@ -2537,6 +2676,9 @@ def review_reject_demo_package(pkg_id: int, body: ReviewDecisionBody | None = No
         current_path=file_path,
         backup_path=backup_path,
     )
+    if not ok and _playground_gone(instance_id):
+        # The run's ephemeral playground was already released, so the fix went with it.
+        ok, message = True, "playground already released; nothing to restore"
     if not ok:
         raise HTTPException(
             status_code=502,
@@ -4750,7 +4892,7 @@ def fix_remediation_package(pkg_id: int, background_tasks: BackgroundTasks) -> d
                 f"Fixer dispatch failed: {type(exc).__name__}: {str(exc)[:300]}",
             )
 
-    background_tasks.add_task(_dispatch)
+    background_tasks.add_task(_playground_release_after(fix_run_uuid, _dispatch))
     return {"agent_run_id": fix_run_uuid, "package_id": pkg_id, "status": "dispatched"}
 
 
