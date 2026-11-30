@@ -641,3 +641,29 @@ Decisions this confirmed or changed:
 Not done in Stage 1 (by design): the lease table, provider, target resolver, guard/lock changes,
 teardown, and the Amazon Linux OS profile. The builder used the existing env3 instance profile; per
 lease scoped profiles belong to Stage 5.
+### 18e. Update after merging main (concurrency work already on main)
+
+Main (merged into this branch as `f2b3801`) now contains DB-backed leases that cover part of this
+design. Verified by reading the code and running its tests (12 passed):
+
+- `public.run_leases` (migration `0044_run_leases.sql`, applied to dev and prod by the owner) and
+  `apps/api/app/leases.py` (`hold_lease`: insert-or-ignore acquire, heartbeat every ttl/3, takeover
+  after expiry).
+- SA-4 dispatch now takes the lease `fixer:<target_instance_id>` instead of the process
+  `threading.Lock` and the unscoped `any_concurrent_run` poll. Fixes on different instances run in
+  parallel. Reset endpoints take the same lease and return 409 if a fix is running.
+- `_guard_env2_free_for_trigger()` is removed from all five trigger endpoints, including plain
+  ingest (`/agents/trigger`).
+- SA-1 takes a per-scanner lease and the watermark can no longer move backwards.
+
+Effect on the plan:
+- Section 1 (problem) is now partly resolved on main. The remaining limit is that every run still
+  targets the same instance, so fixes still queue behind each other.
+- Stage 3 shrinks to wiring: with a per-run instance, the existing key `fixer:<instance_id>`
+  gives parallel runs with no redesign. Playground capacity can reuse `hold_lease`.
+- Still open: `cancel_run` deletes other users' findings (unchanged on main);
+  `/admin/env2/force-release` drops only the lease of this backend's configured instance, so it
+  must learn about per-run leases; `_get_env2_status` and the reset guard still look at the shared
+  instance only.
+- The playground lease table is a different concept from `run_leases` (which instance belongs to
+  which run, versus who is fixing on an instance right now) and keeps its own migration.

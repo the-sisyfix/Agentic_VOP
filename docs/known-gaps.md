@@ -78,3 +78,9 @@ never in the PROD-hosting account.
 - The builder and verification clones use env3's broad instance profile. Replace with a minimal
   SSM-only profile for builds and per-lease scoped profiles for playgrounds.
 - The Trivy database baked into the image goes stale between rebuilds; Trivy refreshes it on use.
+## KG-7: Duplicate migration number
+
+`supabase/migrations/` has two files numbered `0044`: `0044_hardening_runs.sql` and
+`0044_run_leases.sql`. Both are already applied by hand. Renumber when the next migration is
+added (the playground lease table would be `0045` or later), and record which numbers are applied
+in dev and prod so the order is unambiguous.
