@@ -84,3 +84,10 @@ never in the PROD-hosting account.
 `0044_run_leases.sql`. Both are already applied by hand. Renumber when the next migration is
 added (the playground lease table would be `0045` or later), and record which numbers are applied
 in dev and prod so the order is unambiguous.
+## KG-8: Demo fixes can report success without changing anything (found in live test)
+
+Run `38b6090a` (dev, 2026-11-30): two packages were marked `fixed` although every edit was skipped.
+Causes: SA-3 planned against a drifted baseline file (env3 `appsec-lab/auth.py` already edited by an
+earlier run), and the SAST re-scan passes when its rule file is missing (KG-5). Nothing checks that
+at least one edit was applied before a package is marked `fixed`. Master's "no_fix_needed" check only
+counts EDIT_PATH steps that were attempted, and skipped no-op edits never get that far.

@@ -667,3 +667,32 @@ Effect on the plan:
   instance only.
 - The playground lease table is a different concept from `run_leases` (which instance belongs to
   which run, versus who is fixing on an instance right now) and keeps its own migration.
+### 18f. Live tests of the wiring (dev, ephemeral mode)
+
+**Service smoke test:** 21 of 21 checks passed against AWS and the dev `playground_leases` table.
+Acquire took 9 s; ready (boot, probe, CSPM apply with the lease prefix, 8 real resources) took
+107 s; release (terraform destroy, terminate) took 23 s. The bucket and state object were gone
+afterwards and env3's own state was untouched.
+
+**Full demo pipeline** (`/agents/trigger_demo`, `semgrep-ec2`, local backend on the dev project):
+- The playground was claimed and launching 25 s after the trigger, while ingestion ran.
+- All three fix runs targeted the playground (`i-08ea5f7ac1c9f2b7d`), none targeted env3.
+- The lease was released when the run completed (about 18 minutes end to end). Nothing was left in
+  AWS.
+
+The fix results themselves are not trustworthy, for two reasons that are not part of the playground
+code (both reproduce in static mode):
+1. **Baseline drift.** SA-3 reads files from the baseline instance (env3). Env3's `auth.py` had
+   already been edited by an earlier run (secrets replaced with `os.environ.get`), while the
+   playground has the pristine vulnerable file. SA-3 therefore emitted no-op edits, which SA-4
+   skipped. The two "fixed" packages changed nothing.
+2. **False-pass re-scan (KG-5).** The SAST re-scan uses
+   `--config /opt/vuln-labs/appsec-lab/semgrep-rules.yaml`, which does not exist, and pipes into
+   `grep -c ... || true`. Semgrep fails, the count is 0, and the test passes. It also scanned
+   `config.py` instead of the edited `auth.py`.
+
+The third package rolled back because a planned "functional test" step ran `curl` against an app
+that is not running (exit 7).
+
+Consequence for the design: in ephemeral mode SA-3 should read from the run's own playground (it is
+pristine and is exactly what gets fixed), and SA-4 should verify the file hash before editing.
