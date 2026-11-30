@@ -91,3 +91,29 @@ Causes: SA-3 planned against a drifted baseline file (env3 `appsec-lab/auth.py` 
 earlier run), and the SAST re-scan passes when its rule file is missing (KG-5). Nothing checks that
 at least one edit was applied before a package is marked `fixed`. Master's "no_fix_needed" check only
 counts EDIT_PATH steps that were attempted, and skipped no-op edits never get that far.
+## KG-9: SAST/SCA re-scans cannot fail (verified 2026-11-30)
+
+Applies to `CodeEditStrategy` and `DependencyStrategy` (semgrep, bandit, trivy-fs, serverless).
+IaC, image and OS strategies use different comparators and were not checked for this.
+
+`CodeEditStrategy._evaluate_rescan_result` ignores `expected` and the grep count. With the planned
+shape `semgrep ... | grep -c '<rule>' || true`, the exit code is always 0, so the result is always
+PASS. Tested on env3 (temp copies) through the real evaluator:
+
+| Case | grep count | exit | Verdict |
+|---|---|---|---|
+| Rule file missing (the path SA-3 is told to use) | 0 | 0 | PASS |
+| Real rule file, file still vulnerable | 1 | 0 | PASS (wrong) |
+| Real rule file, file fixed | 0 | 0 | PASS |
+| Real rules, scanner exit code only, vulnerable | - | 1 | FAIL |
+| Real rules, scanner exit code only, fixed | - | 1 | FAIL (other rules still fire in the file) |
+
+Also verified:
+- The prompt's rule path `/opt/vuln-labs/appsec-lab/semgrep-rules.yaml` exists on no instance
+  checked. The scan source writes it to `/opt/vuln-labs/results/`, and semgrep prefixes rule ids with
+  that directory (`opt.vuln-labs.results.<rule>`), which is what the registry filters use.
+- Env2/env3 have no `/opt/vuln-labs/results/` at all; the golden image does.
+- The planned re-scan sometimes scans a different file than the one edited (`config.py` vs `auth.py`).
+- Dev project history: 18 of 18 SAST re-scans passed. 12 of them ran where the rule file is missing
+  (10 on env3, 2 on a playground); 6 ran on `i-013eada03c27be22a`, which no longer exists. None could
+  have failed. The production project was not checked.
