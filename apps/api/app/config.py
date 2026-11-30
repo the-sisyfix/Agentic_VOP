@@ -100,6 +100,28 @@ class Settings(BaseSettings):
     # AWS region for env2 + SSM RunCommand calls.
     aws_region: str = "us-east-1"
 
+    # --- Ephemeral remediation playground (see app/services/playground) ---
+    # "static"    (default) every fix runs on FIXER_ENV2_INSTANCE_ID, exactly as before.
+    # "ephemeral" every pipeline run gets its own short-lived instance from the golden AMI.
+    # Nothing in the playground package is used while this is "static".
+    playground_mode: str = "static"
+    # SSM parameter holding the current golden AMI id (published by infra/playground-ami).
+    playground_ami_param: str = "/sisyfix/dev/playground/ami/ubuntu2004-labs/latest"
+    playground_instance_type: str = "t3.small"
+    # Existing IAM instance profile (SSM access). Required when mode is "ephemeral".
+    playground_instance_profile: str = ""
+    # Optional network overrides; empty = default VPC subnet + a shared no-ingress group.
+    playground_subnet_id: str = ""
+    playground_security_group_id: str = ""
+    # Terraform state backend used by the CSPM lab on each playground.
+    playground_state_bucket: str = ""
+    playground_lock_table: str = ""
+    # Simultaneous playgrounds allowed. Hard cap enforced in the database.
+    playground_max_leases: int = 5
+    playground_ttl_minutes: int = 240
+    playground_idle_minutes: int = 30
+    playground_provision_timeout_minutes: int = 20
+
     # --- Image Hardening (separate feature; see app/services/image_hardening) ---
     # Core runtime config for the hardening pipeline. These are permanent
     # production settings (not test-only) — only the VALUES change per
