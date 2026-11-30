@@ -2871,18 +2871,82 @@ class CancelRunResponse(BaseModel):
     raw_findings_deleted: int
 
 
+def _delete_run_findings(sb, run_id: str, scanners: list[str]) -> tuple[int, int]:
+    """Delete the `issues` and `raw_findings` rows that THIS run created.
+
+    Rows are matched on `agent_run_id`, not on the scanner, so cancelling one
+    run never removes findings another user's run (or an earlier completed run)
+    produced for the same scanner. Returns (issues_deleted, raw_findings_deleted).
+
+    The scanner watermark is reset only when no other rows remain for that
+    scanner: the retry then refetches from scratch, as before. If other runs'
+    rows exist, resetting would make the retry refetch (and duplicate) them,
+    so the watermark is left as it is.
+    """
+    issues_deleted = 0
+    raw_findings_deleted = 0
+
+    for scanner in scanners:
+        # Count before delete so we can report numbers
+        i_count = (
+            sb.table("issues")
+            .select("id", count="exact")
+            .eq("source", scanner)
+            .eq("agent_run_id", run_id)
+            .limit(1)
+            .execute()
+            .count
+            or 0
+        )
+        r_count = (
+            sb.table("raw_findings")
+            .select("id", count="exact")
+            .eq("source", scanner)
+            .eq("agent_run_id", run_id)
+            .limit(1)
+            .execute()
+            .count
+            or 0
+        )
+        sb.table("issues").delete().eq("source", scanner).eq("agent_run_id", run_id).execute()
+        sb.table("raw_findings").delete().eq("source", scanner).eq("agent_run_id", run_id).execute()
+
+        others = 0
+        for table in ("issues", "raw_findings"):
+            others += (
+                sb.table(table)
+                .select("id", count="exact")
+                .eq("source", scanner)
+                .limit(1)
+                .execute()
+                .count
+                or 0
+            )
+        if others == 0:
+            sb.table("connection_registry").update({"last_fetched_at": None}).eq(
+                "tool", scanner
+            ).execute()
+
+        issues_deleted += i_count
+        raw_findings_deleted += r_count
+
+    return issues_deleted, raw_findings_deleted
+
+
 @app.post("/agents/runs/{run_id}/cancel", response_model=CancelRunResponse)
 def cancel_run(run_id: str) -> CancelRunResponse:
-    """Cancel an in-flight agent run and wipe its scanner's data.
+    """Cancel an in-flight agent run and wipe the data it created.
 
     Effect:
       1. Sets cancellation_requested=true on agent_runs (Master + Sub-Agents
          poll this and bail at their next checkpoint).
       2. Marks the run as 'cancelled'.
-      3. DELETES every row in `issues` and `raw_findings` for the scanner(s)
-         this run targeted — gives the user a clean slate for retry.
-      4. Resets the connection_registry watermark for each scanner so the
-         next fetch starts from the beginning.
+      3. DELETES the `issues` and `raw_findings` rows this run created for
+         the scanner(s) it targeted (matched on agent_run_id), so other runs'
+         findings for the same scanner are untouched.
+      4. Resets the connection_registry watermark for a scanner only when no
+         other findings remain for it, so the next fetch starts from the
+         beginning without duplicating other runs' rows.
 
     Idempotent — safe to call again on an already-cancelled run.
     """
@@ -2913,36 +2977,7 @@ def cancel_run(run_id: str) -> CancelRunResponse:
         }
     ).eq("run_id", run_id).execute()
 
-    issues_deleted = 0
-    raw_findings_deleted = 0
-
-    for scanner in scanners:
-        # Count before delete so we can report numbers
-        i_count = (
-            sb.table("issues")
-            .select("id", count="exact")
-            .eq("source", scanner)
-            .limit(1)
-            .execute()
-            .count
-            or 0
-        )
-        r_count = (
-            sb.table("raw_findings")
-            .select("id", count="exact")
-            .eq("source", scanner)
-            .limit(1)
-            .execute()
-            .count
-            or 0
-        )
-        sb.table("issues").delete().eq("source", scanner).execute()
-        sb.table("raw_findings").delete().eq("source", scanner).execute()
-        sb.table("connection_registry").update({"last_fetched_at": None}).eq(
-            "tool", scanner
-        ).execute()
-        issues_deleted += i_count
-        raw_findings_deleted += r_count
+    issues_deleted, raw_findings_deleted = _delete_run_findings(sb, run_id, scanners)
 
     return CancelRunResponse(
         run_id=run_id,
