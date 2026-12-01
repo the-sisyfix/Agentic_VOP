@@ -50,6 +50,7 @@ from ..tools.remote_exec import (
     RemoteExecError,
     RemoteExecutor,
 )
+from . import rescan_builder
 from .base import BaseFixStrategy, runtime_lookup_skip_reason
 
 
@@ -1002,6 +1003,29 @@ class ImageStrategy(BaseFixStrategy):
             rescan_badge = " ✨ RE-SCAN" if is_rescan else ""
             self._emit(ctx, "MESSAGE", f"→ Test {i}/{len(raw_tests)}: {test_name}{rescan_badge}")
 
+            # ----------------------------------------------------------------
+            # Authoritative re-scan (fail-closed) — replaces SA-3's command.
+            #
+            # For trivy-image × 4 variants, SA-4 builds the re-scan from the
+            # finding: `trivy image --format json --quiet --scanners vuln
+            # <image:tag>` with JSON parsed and filtered to the specific
+            # CVE. No `|| true`, no pipes. See strategies/rescan_builder.py
+            # for the full rationale (same bug pattern as the SAST path).
+            # ----------------------------------------------------------------
+            if is_rescan:
+                _source = (ctx.issue or {}).get("source") or ""
+                if rescan_builder.is_supported(_source):
+                    results.append(
+                        self._run_authoritative_rescan(
+                            ctx=ctx,
+                            executor=executor,
+                            test_name=test_name,
+                            emitted_command=command,
+                            emitted_expected=expected,
+                        )
+                    )
+                    continue
+
             # Normalize method to the Literal set ValidationResult expects.
             method_norm = _normalize_method(method)
 
@@ -1119,6 +1143,126 @@ class ImageStrategy(BaseFixStrategy):
             f"({rescan_count} was a scanner re-scan)",
         )
         return results
+
+    def _run_authoritative_rescan(
+        self,
+        *,
+        ctx: FixContext,
+        executor: RemoteExecutor,
+        test_name: str,
+        emitted_command: str,
+        emitted_expected: str,
+    ) -> ValidationResult:
+        """Execute an authoritative Trivy-image re-scan (fail-closed).
+
+        Builds the re-scan via `rescan_builder` from the finding itself.
+        Dispatches on env2, parses the Trivy JSON, filters by the
+        specific CVE. Any failure — builder refusal, exec error,
+        unparseable JSON, CVE still present — produces a FAILED
+        ValidationResult. There is no fallback to exit-code-only
+        semantics: unknown == FAIL.
+        """
+        issue = ctx.issue or {}
+        source = issue.get("source") or ""
+        source_vuln_id = issue.get("source_vuln_id") or ""
+
+        try:
+            plan = rescan_builder.build(
+                source=source,
+                source_vuln_id=source_vuln_id,
+                file_path=ctx.file_path,
+            )
+        except rescan_builder.BuilderError as e:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   🛑 Authoritative re-scan refused by builder: {e}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=emitted_command,
+                expected=emitted_expected,
+                actual=str(e)[:500],
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"rescan_builder: {e}",
+            )
+
+        self._emit(ctx, "MESSAGE", f"   📏 Authoritative re-scan: {plan.notes}")
+
+        safety = validate_command(plan.command, self._build_dir(ctx))
+        if not safety.allowed:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   🛑 Safety blocked authoritative re-scan — {safety.reason}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=plan.command,
+                expected=emitted_expected,
+                actual="",
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"Safety blocked authoritative re-scan: {safety.reason}",
+            )
+
+        timeout = self._timeout_for(plan.command)
+        try:
+            cmd_result = executor.run_command(
+                plan.command,
+                working_directory=self._build_dir(ctx),
+                timeout_s=timeout,
+            )
+        except (RemoteExecError, CommandTimeoutError) as e:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   ✗ Authoritative re-scan exec error: {type(e).__name__}: {str(e)[:200]}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=plan.command,
+                expected=emitted_expected,
+                actual=str(e)[:500],
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"Exec error during authoritative re-scan: {type(e).__name__}",
+            )
+
+        verdict = plan.parser(
+            cmd_result.stdout or "",
+            cmd_result.stderr or "",
+            cmd_result.exit_code,
+        )
+
+        note = verdict.note
+        if verdict.scanner_error:
+            note = f"{verdict.note} | scanner_error: {verdict.scanner_error}"
+
+        self._emit(
+            ctx,
+            "MESSAGE" if verdict.passed else "ERROR",
+            (
+                f"   {'✓' if verdict.passed else '✗'} "
+                f"Authoritative re-scan {'PASSED' if verdict.passed else 'FAILED'}: {note[:300]}"
+            ),
+        )
+
+        return ValidationResult(
+            test_name=test_name,
+            method="cli",
+            command=plan.command,
+            expected=f"0 matches of {source_vuln_id!r} on target",
+            actual=(cmd_result.stdout or cmd_result.stderr or "")[:10000],
+            passed=verdict.passed,
+            duration_ms=cmd_result.duration_ms,
+            is_rescan=True,
+            comparison_note=note,
+        )
 
     @staticmethod
     def _check_expected(expected: str, actual: str, exit_code: int) -> bool:
