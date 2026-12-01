@@ -47,6 +47,7 @@ from ..tools.remote_exec import (
     RemoteExecError,
     RemoteExecutor,
 )
+from . import rescan_builder
 from .base import CLOUD_DEPLOY_RE, CLOUD_RUNTIME_LOOKUP_RE, BaseFixStrategy
 
 
@@ -640,6 +641,37 @@ class CodeEditStrategy(BaseFixStrategy):
                 f"→ Test {idx}/{len(validation_tests)}: {test_name}{rescan_tag}",
             )
 
+            # ----------------------------------------------------------------
+            # Authoritative re-scan (fail-closed) — replaces SA-3's command.
+            #
+            # For scanners the rescan_builder supports (semgrep, serverless,
+            # trivy-fs, trivy-image × 4), SA-4 constructs the re-scan from
+            # the finding itself: real rule file path baked in, structured
+            # JSON output, no `|| true`, no pipe-to-grep. The parser PASSes
+            # only when the specific rule_id / CVE is actually absent from
+            # the edited target. Scanner crash, missing rules, unparseable
+            # JSON → FAIL, never silent PASS.
+            #
+            # This bypasses _looks_like_rescan's fragile command-string
+            # heuristic AND _evaluate_rescan_result's exit-code fallback,
+            # both of which silently passed on `|| true`-suffixed shells.
+            # See strategies/rescan_builder.py for the full rationale.
+            # ----------------------------------------------------------------
+            if is_rescan:
+                _issue = ctx.issue or {}
+                _source = _issue.get("source") or ""
+                if rescan_builder.is_supported(_source):
+                    results.append(
+                        self._run_authoritative_rescan(
+                            ctx=ctx,
+                            executor=executor,
+                            test_name=test_name,
+                            emitted_command=command,
+                            emitted_expected=expected,
+                        )
+                    )
+                    continue
+
             if method != "cli":
                 self._emit(
                     ctx,
@@ -934,6 +966,142 @@ class CodeEditStrategy(BaseFixStrategy):
         if any(v in command for v in _SCANNER_CLI_VERBS):
             return self.config.rescan_timeout_s
         return self.config.ssm_command_timeout_s
+
+    def _run_authoritative_rescan(
+        self,
+        *,
+        ctx: FixContext,
+        executor: RemoteExecutor,
+        test_name: str,
+        emitted_command: str,
+        emitted_expected: str,
+    ) -> ValidationResult:
+        """Execute an authoritative scanner re-scan (fail-closed).
+
+        Builds the re-scan via `rescan_builder` from the finding itself
+        (not from SA-3's emitted command). Any failure in the builder,
+        the executor, or the parser — crash, timeout, unparseable JSON,
+        scanner-internal error, rule still fires — produces a FAILED
+        ValidationResult. There is no fallback to exit-code-only
+        semantics: unknown == FAIL.
+
+        The returned ValidationResult carries the AUTHORITATIVE command
+        in `command` (so the trace shows what actually ran) and the
+        scanner's raw stdout in `actual` (so humans can audit).
+        """
+        issue = ctx.issue or {}
+        source = issue.get("source") or ""
+        source_vuln_id = issue.get("source_vuln_id") or ""
+        file_path = ctx.file_path
+
+        # Build the plan — fail-closed on any builder-side refusal.
+        try:
+            plan = rescan_builder.build(
+                source=source,
+                source_vuln_id=source_vuln_id,
+                file_path=file_path,
+            )
+        except rescan_builder.BuilderError as e:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   🛑 Authoritative re-scan refused by builder: {e}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=emitted_command,
+                expected=emitted_expected,
+                actual=str(e)[:500],
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"rescan_builder: {e}",
+            )
+
+        self._emit(
+            ctx,
+            "MESSAGE",
+            f"   📏 Authoritative re-scan: {plan.notes}",
+        )
+
+        # Safety-validate the builder's command too. The builder is
+        # trusted code, but running the result past the same policy
+        # gate keeps this consistent with every other command SA-4
+        # dispatches — one audit path, no exceptions.
+        safety = validate_command(plan.command, ctx.working_directory)
+        if not safety.allowed:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   🛑 Safety blocked authoritative re-scan — {safety.reason}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=plan.command,
+                expected=emitted_expected,
+                actual="",
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"Safety blocked authoritative re-scan: {safety.reason}",
+            )
+
+        # Dispatch.
+        try:
+            cmd_result = executor.run_command(
+                plan.command,
+                working_directory=ctx.working_directory,
+                timeout_s=self.config.rescan_timeout_s,
+            )
+        except (RemoteExecError, CommandTimeoutError) as e:
+            self._emit(
+                ctx,
+                "ERROR",
+                f"   ✗ Authoritative re-scan exec error: {type(e).__name__}: {str(e)[:200]}",
+            )
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=plan.command,
+                expected=emitted_expected,
+                actual=str(e)[:500],
+                passed=False,
+                is_rescan=True,
+                comparison_note=f"Exec error during authoritative re-scan: {type(e).__name__}",
+            )
+
+        verdict = plan.parser(
+            cmd_result.stdout or "",
+            cmd_result.stderr or "",
+            cmd_result.exit_code,
+        )
+
+        note = verdict.note
+        if verdict.scanner_error:
+            note = f"{verdict.note} | scanner_error: {verdict.scanner_error}"
+
+        self._emit(
+            ctx,
+            "MESSAGE" if verdict.passed else "ERROR",
+            (
+                f"   {'✓' if verdict.passed else '✗'} "
+                f"Authoritative re-scan {'PASSED' if verdict.passed else 'FAILED'}: {note[:300]}"
+            ),
+        )
+
+        return ValidationResult(
+            test_name=test_name,
+            method="cli",
+            command=plan.command,
+            # Report "0 matches of this finding" as the expected contract —
+            # this is what PASS actually means, not whatever SA-3 guessed.
+            expected=f"0 matches of {source_vuln_id!r} on target",
+            actual=(cmd_result.stdout or cmd_result.stderr or "")[:10000],
+            passed=verdict.passed,
+            duration_ms=cmd_result.duration_ms,
+            is_rescan=True,
+            comparison_note=note,
+        )
 
     @staticmethod
     def _looks_like_rescan(command: str) -> bool:

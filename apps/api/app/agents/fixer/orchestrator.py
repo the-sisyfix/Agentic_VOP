@@ -1112,6 +1112,67 @@ def _run_lifecycle(
                 "⚠ Verified-PR requested but GITHUB_PAT/REPO not set — skipping PR side.",
             )
 
+    # ------------------------------------------------------------------
+    # No-edit-no-fix guard — refuse to mark fixed when the run didn't
+    # actually mutate anything.
+    #
+    # The authoritative re-scan can legitimately report 0 findings even
+    # when no edit was applied: the scanner may simply never have found
+    # the rule/CVE on the specific file we scanned (e.g. SA-3 pointed at
+    # the wrong file, or every EDIT_FILE step got skipped because the
+    # file was already fixed by a prior run). Without this guard, that
+    # scenario silently marks the package `fixed` even though nothing
+    # on disk changed in this run — a lie we refuse to tell.
+    #
+    # Rule: at least ONE step whose action represents a MUTATING operation
+    # must carry status="success". Verifies, syntax checks, and backup
+    # steps all succeeding is NOT enough — those happen whether or not
+    # a real edit landed. We whitelist the action tags used by each
+    # strategy for actual mutations:
+    #   - code_edit / dependency: "EDIT_FILE"
+    #   - iac:                    "terraform apply" (action="apply" or command)
+    #   - image:                  "docker build" / "docker tag"
+    # Rather than hard-coding every action label, we treat ANY action
+    # containing "EDIT", "APPLY", or "BUILD" (case-insensitive) as a
+    # mutation. This stays generic across future strategies while being
+    # strict enough to catch the no-edit case.
+    # ------------------------------------------------------------------
+    _MUTATION_MARKERS = ("edit", "apply", "build", "upgrade", "install", "patch")
+
+    def _is_mutation(step) -> bool:
+        act = (getattr(step, "action", "") or "").lower()
+        return any(m in act for m in _MUTATION_MARKERS)
+
+    executed_ok = [
+        r for r in step_results if getattr(r, "status", "") == "success" and _is_mutation(r)
+    ]
+    if not executed_ok:
+        emit_fn(
+            ctx.agent_run_id,
+            "sub-agent-4",
+            "ERROR",
+            (
+                "🛑 No edit applied — refusing to mark fixed even though "
+                "re-scan passed (no EDIT_FILE / apply / build step succeeded). "
+                f"({len(step_results)} step(s) total: "
+                + ", ".join(f"{r.action}/{getattr(r, 'status', '?')}" for r in step_results[:5])
+                + ")"
+            ),
+        )
+        rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
+        return StrategyOutcome(
+            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            step_results=step_results,
+            validation_results=validation_results,
+            rollback_results=rollback,
+            backup_reference=backup.backup_reference,
+            terraform_plan_output=plan_out,
+            error_message=(
+                "no mutating step (EDIT_FILE / apply / build) succeeded — "
+                "a passing re-scan without a committed edit is not a fix."
+            ),
+        )
+
     # 🎉 Success
     return StrategyOutcome(
         status="success",
