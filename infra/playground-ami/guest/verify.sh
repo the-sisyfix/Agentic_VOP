@@ -23,7 +23,8 @@ check "activate.sh executable"         test -x /opt/playground/activate.sh
 check "setup marker"                   test -f /opt/vuln-labs/SETUP_COMPLETE
 check "appsec app.py"                  test -f /opt/vuln-labs/appsec-lab/app.py
 check "appsec requirements.txt"        test -f /opt/vuln-labs/appsec-lab/requirements.txt
-check "cspm template"                  test -f /opt/vuln-labs/cspm-lab/main.tf.template
+check "cspm template (outside lab dir)" test -f /opt/playground/templates/cspm-lab/main.tf.template
+check "no template inside the lab dir" test ! -e /opt/vuln-labs/cspm-lab/main.tf.template
 check "cspm main.tf NOT pre-rendered"  test ! -f /opt/vuln-labs/cspm-lab/main.tf
 check "semgrep-rules.yaml"             test -s /opt/vuln-labs/results/semgrep-rules.yaml
 check "serverless-rules.yaml"          test -s /opt/vuln-labs/results/serverless-rules.yaml
@@ -65,6 +66,10 @@ if [ -n "${STATE_BUCKET:-}" ] && [ -n "${LOCK_TABLE:-}" ]; then
   ( cd /opt/vuln-labs/cspm-lab && terraform plan -lock=false -input=false -no-color -detailed-exitcode > /tmp/verify-plan.txt 2>&1; echo "plan_exit=$?" )
   grep -E "^Plan:" /tmp/verify-plan.txt || true
   check "plan creates 8 resources"       grep -q "Plan: 8 to add, 0 to change, 0 to destroy" /tmp/verify-plan.txt
+  # Same shape as the scan source: one framework, so checkov prints a single JSON object.
+  checkov -d /opt/vuln-labs/cspm-lab --check CKV2_AWS_6 --output json --quiet --compact > /tmp/verify-ck.json 2>/dev/null
+  check "checkov output is one object (lab dir has no extra file types)" \
+    python3 -c "import json,sys; sys.exit(0 if isinstance(json.load(open('/tmp/verify-ck.json')), dict) else 1)"
   if /opt/playground/activate.sh --prefix "other-prefix-x" --labs cspm --state-bucket "$STATE_BUCKET" --lock-table "$LOCK_TABLE" >/dev/null 2>&1; then
     bad "activate.sh must refuse a different prefix"
   else

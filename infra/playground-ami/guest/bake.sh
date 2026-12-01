@@ -136,10 +136,12 @@ build_image php-image-lab vuln-php-image:latest
 
 # CSPM lab: template only. Rendered per lease by activate.sh.
 log "cspm lab template + terraform provider cache"
-mkdir -p /opt/vuln-labs/cspm-lab
-fetch "${LABS_RAW}/cspm-lab-template.tf" /opt/vuln-labs/cspm-lab/main.tf.template
+# The template lives OUTSIDE the lab directory: scanners run on the lab directory, and an extra
+# file there changes their output (checkov treats a .template file as CloudFormation).
+mkdir -p /opt/vuln-labs/cspm-lab /opt/playground/templates/cspm-lab
+fetch "${LABS_RAW}/cspm-lab-template.tf" /opt/playground/templates/cspm-lab/main.tf.template
 TMP_TF="$(mktemp -d)"
-sed -e "s/NAME_PLACEHOLDER/bake/g" -e "s/REGION_PLACEHOLDER/us-east-1/g" /opt/vuln-labs/cspm-lab/main.tf.template > "${TMP_TF}/main.tf"
+sed -e "s/NAME_PLACEHOLDER/bake/g" -e "s/REGION_PLACEHOLDER/us-east-1/g" /opt/playground/templates/cspm-lab/main.tf.template > "${TMP_TF}/main.tf"
 ( cd "$TMP_TF" && terraform init -backend=false -input=false -no-color >/dev/null )
 cp -r "${TMP_TF}/.terraform" /opt/vuln-labs/cspm-lab/.terraform
 cp "${TMP_TF}/.terraform.lock.hcl" /opt/vuln-labs/cspm-lab/.terraform.lock.hcl

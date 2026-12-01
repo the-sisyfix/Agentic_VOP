@@ -54,9 +54,10 @@ APPLIED="no"
 if [[ ",${LABS}," == *",cspm,"* ]]; then
   [ -n "$STATE_BUCKET" ] && [ -n "$LOCK_TABLE" ] || fail "--state-bucket and --lock-table are required for the cspm lab"
   D=/opt/vuln-labs/cspm-lab
-  [ -f "$D/main.tf.template" ] || fail "$D/main.tf.template missing (not a playground image?)"
+  TPL=/opt/playground/templates/cspm-lab/main.tf.template
+  [ -f "$TPL" ] || fail "$TPL missing (not a playground image?)"
 
-  sed -e "s/NAME_PLACEHOLDER/${PREFIX}/g" -e "s/REGION_PLACEHOLDER/${REGION}/g" "$D/main.tf.template" > "$D/main.tf"
+  sed -e "s/NAME_PLACEHOLDER/${PREFIX}/g" -e "s/REGION_PLACEHOLDER/${REGION}/g" "$TPL" > "$D/main.tf"
   if grep -q "PLACEHOLDER" "$D/main.tf"; then fail "unrendered placeholder left in main.tf"; fi
   cp "$D/main.tf" "$D/main.tf.original"
 
