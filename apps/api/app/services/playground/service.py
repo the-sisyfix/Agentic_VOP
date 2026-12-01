@@ -195,6 +195,13 @@ class PlaygroundService:
             f"/opt/playground/activate.sh --prefix {lease['name_prefix']} --labs cspm "
             f"--state-bucket {self.cfg.state_bucket} --lock-table {self.cfg.lock_table} "
             f"--region {self.cfg.region} --apply"
+            # Older images keep main.tf.template inside the lab directory, where it makes checkov
+            # also run its CloudFormation scanner (its JSON output becomes a list). Move it out
+            # after activation so the lab directory matches the scan source. No-op on newer images.
+            " && if [ -f /opt/vuln-labs/cspm-lab/main.tf.template ]; then"
+            " mkdir -p /opt/playground/templates/cspm-lab"
+            " && mv /opt/vuln-labs/cspm-lab/main.tf.template /opt/playground/templates/cspm-lab/;"
+            " fi"
         )
         status, out, err = self.provider.run_script(lease["instance_id"], cmd, 600)
         if status != "Success" or "ACTIVATE_RESULT" not in out:

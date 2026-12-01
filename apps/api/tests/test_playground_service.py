@@ -262,6 +262,19 @@ def test_wait_ready_activates_the_cspm_lab_with_the_lease_prefix():
     assert "--apply" in activation and "--state-bucket bucket" in activation
 
 
+def test_activation_moves_the_template_out_of_the_scanned_lab_dir():
+    svc, fdb, prov, _ = make()
+    svc.acquire("run-1", labs=["cspm"])
+    svc.wait_ready("run-1")
+
+    activation = prov.scripts[1][1]
+    assert (
+        "mv /opt/vuln-labs/cspm-lab/main.tf.template /opt/playground/templates/cspm-lab/"
+        in activation
+    )
+    assert activation.index("activate.sh") < activation.index("mv ")  # old images read it first
+
+
 def test_wait_ready_failure_tears_down_and_frees_the_slot():
     svc, fdb, prov, _ = make(max_leases=1)
     lease = svc.acquire("run-1", labs=["cspm"])
