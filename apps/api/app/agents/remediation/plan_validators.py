@@ -132,7 +132,23 @@ def validate_package(pkg: Any, *, primary_issue: dict, family: str) -> list[Vali
                         pathway_index=pi,
                     )
                 )
-    return issues
+    # SA-4 executes only the recommended pathway. A pathway that can apply no
+    # edit is fatal there; in an alternative pathway it is a warning, so a
+    # good recommended plan is not discarded for a broken fallback.
+    recommended = _recommended_index(pkg)
+    return [
+        ValidationIssue(i.check, "warning", i.message, i.pathway_index, i.step_index)
+        if i.check == "no_applicable_edit" and i.pathway_index != recommended
+        else i
+        for i in issues
+    ]
+
+
+def _recommended_index(pkg: Any) -> int:
+    val = getattr(pkg, "recommended_pathway_index", None)
+    if val is None and isinstance(pkg, dict):
+        val = pkg.get("recommended_pathway_index")
+    return int(val or 0)
 
 
 def has_errors(issues: list[ValidationIssue]) -> bool:
@@ -306,11 +322,77 @@ def _validate_rescan_cve_match(
     return []
 
 
+def _validate_structured_markers(
+    pathway: Any, pi: int, _primary: dict, _family: str
+) -> list[ValidationIssue]:
+    """#EDIT_FILE / #VERIFY_ABSENT blocks must parse, or SA-4 skips them.
+
+    SA-4 parses these blocks with the same functions used here; a block that
+    doesn't parse (unclosed JSON, missing field) is skipped at execution, so
+    a plan whose every edit is malformed cannot change anything and is
+    guaranteed to roll back after spending a fix run. That case is an error
+    (plan rejected before dispatch). A malformed block alongside valid edits
+    is a warning: SA-4 isolates it and the valid edits still apply.
+    """
+    from ..fixer.tools.edit_file import (  # noqa: PLC0415
+        EDIT_FILE_MARKER,
+        parse_edit_spec,
+        parse_verify_absent_spec,
+    )
+
+    out: list[ValidationIssue] = []
+    edits_total = edits_bad = 0
+    for si, step in enumerate(_iter_steps(pathway)):
+        text = _step_command(step)
+        if EDIT_FILE_MARKER in text:
+            edits_total += 1
+            try:
+                parse_edit_spec(text)
+            except ValueError as e:
+                edits_bad += 1
+                out.append(
+                    ValidationIssue(
+                        check="malformed_edit_file",
+                        severity="warning",
+                        message=f"step {si + 1} #EDIT_FILE does not parse: {str(e)[:160]}",
+                        pathway_index=pi,
+                        step_index=si,
+                    )
+                )
+        if "#VERIFY_ABSENT" in text:
+            try:
+                parse_verify_absent_spec(text)
+            except ValueError as e:
+                out.append(
+                    ValidationIssue(
+                        check="malformed_verify_absent",
+                        severity="warning",
+                        message=f"step {si + 1} #VERIFY_ABSENT does not parse: {str(e)[:160]}",
+                        pathway_index=pi,
+                        step_index=si,
+                    )
+                )
+    if edits_total and edits_bad == edits_total:
+        out.append(
+            ValidationIssue(
+                check="no_applicable_edit",
+                severity="error",
+                message=(
+                    f"all {edits_total} #EDIT_FILE block(s) fail to parse — the plan cannot "
+                    "change the file and would roll back"
+                ),
+                pathway_index=pi,
+            )
+        )
+    return out
+
+
 _VALIDATORS = (
     _validate_no_op_sed,
     _validate_wrong_tool_for_family,
     _validate_masked_failure,
     _validate_rescan_cve_match,
+    _validate_structured_markers,
 )
 
 

@@ -556,6 +556,12 @@ def _extract_iac_context(issue: dict, raw: dict | None) -> dict:
             else None
         )
         or ([raw["line_number"], raw["line_number"]] if raw.get("line_number") else None)  # Bandit
+        or (
+            # scan-server's semgrep / serverless shape: flat start_line / end_line
+            [raw["start_line"], raw.get("end_line") or raw["start_line"]]
+            if isinstance(raw.get("start_line"), int)
+            else None
+        )
     )
 
     return {
@@ -783,7 +789,9 @@ def plan_remediation(
                 or issue.get("cve_id")
                 or (issue.get("source_raw") or {}).get("check_id")
             )
-            kb_examples = retrieve_examples(sb, check_id=check_id, family=family)
+            kb_examples = retrieve_examples(
+                sb, check_id=check_id, family=family, source=issue.get("source")
+            )
             if kb_examples:
                 kb_context = format_examples_for_prompt(kb_examples)
                 emit_trace(

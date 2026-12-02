@@ -302,6 +302,28 @@ pip3 install "argcomplete<3.6" --break-system-packages 2>/dev/null || pip3 insta
 pip3 install checkov --break-system-packages 2>/dev/null || pip3 install checkov
 %{ endif ~}
 
+%{ if install_scanners ~}
+# =============================================================================
+# 5b. Lay down canonical scanner rule files (every env that has scanners).
+#
+# Rationale: the semgrep + serverless rule files used to be embedded inline
+# inside scan-server.py, which meant they only materialized on env1 (the
+# scan-source host) AS A SIDE EFFECT of handling an HTTP scan request.
+# env2/env3 (fix-target hosts) never got the files, so authoritative SA-4
+# re-scans run on those hosts had no rules to scan against and silently
+# crashed. We now install the canonical rule files at boot on every env
+# that has semgrep, so a direct `semgrep scan --config <path>` call works
+# from anywhere (env1's scan-server reads the same files via a sibling
+# lookup — single source of truth, repo-owned).
+# =============================================================================
+mkdir -p /opt/vuln-labs/results
+for _rules in semgrep-rules.yaml serverless-rules.yaml; do
+  curl -fsSL "https://raw.githubusercontent.com/the-sisyfix/Agentic_VOP/main/infra/vuln-labs/$_rules" \
+    -o "/opt/vuln-labs/results/$_rules"
+done
+chmod 644 /opt/vuln-labs/results/*.yaml
+%{ endif ~}
+
 %{ if install_scan_server ~}
 # =============================================================================
 # 6. Install and Start Scan Server (scan-source role only)
@@ -309,6 +331,14 @@ pip3 install checkov --break-system-packages 2>/dev/null || pip3 install checkov
 # =============================================================================
 curl -fsSL "https://raw.githubusercontent.com/the-sisyfix/Agentic_VOP/main/infra/vuln-labs/scan-server.py" \
   -o /opt/vuln-labs/scan-server.py
+# Ship canonical rule files next to scan-server.py too — its sibling-
+# lookup picks them up and writes them into /opt/vuln-labs/results/
+# when a scan runs, keeping scan-server's local copy honest even if
+# the /opt/vuln-labs/results/ files are edited out-of-band.
+for _rules in semgrep-rules.yaml serverless-rules.yaml; do
+  curl -fsSL "https://raw.githubusercontent.com/the-sisyfix/Agentic_VOP/main/infra/vuln-labs/$_rules" \
+    -o "/opt/vuln-labs/$_rules"
+done
 
 # Replace port placeholder if needed
 sed -i 's/8090/${scan_server_port}/g' /opt/vuln-labs/scan-server.py

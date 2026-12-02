@@ -86,6 +86,9 @@ class IaCStrategy(BaseFixStrategy):
 
     name = "IaC (Terraform)"
     strategy_key = "iac"
+    # Baseline applies only to findings rescan_builder judges (serverless .tf
+    # rules). Checkov keeps its resource-scoped judge and gets no baseline.
+    authoritative_baseline = True
 
     def __init__(
         self,
@@ -438,7 +441,9 @@ class IaCStrategy(BaseFixStrategy):
         results: list[ValidationResult] = []
 
         validation_tests = ctx.pathway.get("validation_tests", [])
-        if not validation_tests:
+        builder_supported = self.uses_authoritative_rescan(ctx)
+        authoritative_ran = False
+        if not validation_tests and not builder_supported:
             self._emit(ctx, "ERROR", "❌ Validate phase: no validation_tests in package pathway")
             return results
 
@@ -468,6 +473,22 @@ class IaCStrategy(BaseFixStrategy):
                 "MESSAGE",
                 f"   method={method}, expected≈{self._one_line(expected, 100)!r}",
             )
+
+            # Serverless .tf findings: SA-4 judges with the authoritative,
+            # fail-closed re-scan (real rule file, the edited file, one rule)
+            # instead of SA-3's command. Checkov is unaffected.
+            if is_rescan and builder_supported:
+                authoritative_ran = True
+                results.append(
+                    self._run_authoritative_rescan(
+                        ctx=ctx,
+                        executor=executor,
+                        test_name=test_name,
+                        emitted_command=command,
+                        emitted_expected=expected,
+                    )
+                )
+                continue
 
             if method != "cli":
                 self._emit(
@@ -615,6 +636,23 @@ class IaCStrategy(BaseFixStrategy):
                 "MESSAGE" if passed else "ERROR",
                 f"   {'✓' if passed else '✗'} {test_name}: {outcome} "
                 f"(expected≈{self._one_line(expected, 80)!r} vs actual≈{self._one_line(actual, 80)!r})",
+            )
+
+        # A fix is never validated without the scanner re-checking the finding.
+        if builder_supported and not authoritative_ran:
+            self._emit(
+                ctx,
+                "MESSAGE",
+                "→ No scanner re-scan in the package tests — SA-4 adds the authoritative re-scan",
+            )
+            results.append(
+                self._run_authoritative_rescan(
+                    ctx=ctx,
+                    executor=executor,
+                    test_name="Authoritative re-scan (added by SA-4)",
+                    emitted_command="",
+                    emitted_expected="",
+                )
             )
 
         # Summary: how many rescans, how many passed

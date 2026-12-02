@@ -50,6 +50,7 @@ from ..tools.remote_exec import (
     RemoteExecError,
     RemoteExecutor,
 )
+from . import rescan_builder
 from .base import BaseFixStrategy, runtime_lookup_skip_reason
 
 
@@ -61,7 +62,6 @@ from .base import BaseFixStrategy, runtime_lookup_skip_reason
 # =============================================================================
 _DEFAULT_DOCKERFILE = "/opt/vuln-labs/infra-lab/Dockerfile"
 _DEFAULT_BUILD_DIR = "/opt/vuln-labs/infra-lab"
-_DEFAULT_IMAGE_REF = "vuln-lab-image:latest"
 
 
 # =============================================================================
@@ -117,6 +117,10 @@ def _normalize_method(method: str | None) -> str:
     return "cli"  # bash, shell, container, unset — all execute as shell commands
 
 
+# `sed -i` / `sed --in-place` (with any other flags before it).
+_SED_IN_PLACE_RE = re.compile(r"\bsed\s+(?:-[^\s]*\s+)*(?:-\w*i\w*|--in-place)\b")
+
+
 class ImageStrategy(BaseFixStrategy):
     """Strategy for container-image findings.
 
@@ -127,6 +131,9 @@ class ImageStrategy(BaseFixStrategy):
 
     name = "Container Image"
     strategy_key = "image"
+    # Before/after judging: the orchestrator re-scans the image before any
+    # edit (present → fix, absent → already remediated, error → no edit).
+    authoritative_baseline = True
 
     def __init__(
         self,
@@ -156,6 +163,14 @@ class ImageStrategy(BaseFixStrategy):
             run_id=ctx.agent_run_id,
         )
 
+    def _executor_for(self, ctx: FixContext) -> RemoteExecutor:
+        """Name the shared re-scan path in BaseFixStrategy expects."""
+        return self._executor(ctx)
+
+    def _rescan_timeout_s(self, ctx: FixContext) -> int:
+        """Image scans analyse every layer; same ceiling as any trivy image step."""
+        return max(super()._rescan_timeout_s(ctx), self._timeout_for("trivy image"))
+
     def _dockerfile_path(self, ctx: FixContext) -> str:
         """Prefer SA-3's extracted file_path; fall back to lab default."""
         return ctx.file_path or _DEFAULT_DOCKERFILE
@@ -165,14 +180,34 @@ class ImageStrategy(BaseFixStrategy):
         return ctx.working_directory or _DEFAULT_BUILD_DIR
 
     def _image_ref(self, ctx: FixContext) -> str:
-        """Image name:tag to rebuild. SA-3 may have extracted this into
-        ctx.resource_name (e.g. `vuln-lab-image:latest`). Fallback to the
-        env2 lab default.
+        """The image this finding is fixed on: the same one the re-scan judges.
+
+        Never falls back to another lab's image: a python-lab finding whose
+        scan target is 'Python' must still back up, rebuild and roll back
+        vuln-python-image, not the infra lab's image. Empty when unknown;
+        pre-flight refuses that.
         """
-        resource = (ctx.resource_name or "").strip()
-        if resource and (":" in resource or "/" in resource):
-            return resource
-        return _DEFAULT_IMAGE_REF
+        return (
+            rescan_builder.image_ref_for((ctx.issue or {}).get("source") or "", ctx.resource_name)
+            or ""
+        )
+
+    def _image_ref_problem(self, ctx: FixContext) -> str | None:
+        """Why this finding's image cannot be fixed safely, or None."""
+        source = (ctx.issue or {}).get("source") or ""
+        ref = self._image_ref(ctx)
+        if not ref:
+            return (
+                f"no image known for source {source!r} (scan target {ctx.resource_name!r}); "
+                "refusing to guess one"
+            )
+        named = rescan_builder.image_ref_from_target(ctx.resource_name)
+        if named and named != ref:
+            return (
+                f"finding is about image {named!r} but source {source!r} is judged on {ref!r}; "
+                "fixing one image and judging another would be meaningless"
+            )
+        return None
 
     def _timeout_for(self, command: str) -> int:
         """docker build is slow — give it a much larger ceiling than the
@@ -394,7 +429,11 @@ class ImageStrategy(BaseFixStrategy):
             )
         self._emit(ctx, "MESSAGE", f"✓ Pre-flight: Dockerfile present at {df_path}")
 
-        # 4. Target image exists (backup depends on it)
+        # 4. Target image is known, consistent with the judge, and exists
+        #    (backup depends on it)
+        problem = self._image_ref_problem(ctx)
+        if problem:
+            return PreFlightResult(ready=False, blocking_reason=problem)
         image_ref = self._image_ref(ctx)
         try:
             r = executor.run_command(
@@ -737,19 +776,14 @@ class ImageStrategy(BaseFixStrategy):
                     "MESSAGE",
                     f"   ✓ Step {i} skipped — fix already applied (target pattern present in file)",
                 )
-                ts = utcnow()
+                # Not run, so recorded as skipped with no command: a step
+                # that never executed must not count as the edit.
                 results.append(
-                    StepResult(
-                        step_num=i,
-                        action=step_text[:200],
-                        command=combined,
-                        stdout="already_fixed: target pattern already present in Dockerfile",
-                        stderr="",
-                        exit_code=0,
-                        duration_ms=0,
-                        status="success",
-                        started_at=ts,
-                        finished_at=ts,
+                    self._skipped_step(
+                        i,
+                        step_text[:200],
+                        "already_fixed: target pattern already present in Dockerfile"
+                        + f" | not run: {combined[:300]}",
                     )
                 )
                 continue
@@ -767,19 +801,14 @@ class ImageStrategy(BaseFixStrategy):
                     f"(Tomcat/nginx/etc start as foreground daemons). "
                     f"Validation via trivy re-scan is authoritative.",
                 )
-                ts = utcnow()
+                # Not run, so recorded as skipped with no command: a step
+                # that never executed must not count as the edit.
                 results.append(
-                    StepResult(
-                        step_num=i,
-                        action=step_text[:200],
-                        command=combined,
-                        stdout="skipped: docker run on server image would hang (no exit condition)",
-                        stderr="",
-                        exit_code=0,
-                        duration_ms=0,
-                        status="success",
-                        started_at=ts,
-                        finished_at=ts,
+                    self._skipped_step(
+                        i,
+                        step_text[:200],
+                        "skipped: docker run on server image would hang (no exit condition)"
+                        + f" | not run: {combined[:300]}",
                     )
                 )
                 continue
@@ -796,19 +825,14 @@ class ImageStrategy(BaseFixStrategy):
                     f"   ⏭ Step {i} skipped — docker push not supported in env2 "
                     f"(no registry auth). Fix is validated locally via trivy re-scan.",
                 )
-                ts = utcnow()
+                # Not run, so recorded as skipped with no command: a step
+                # that never executed must not count as the edit.
                 results.append(
-                    StepResult(
-                        step_num=i,
-                        action=step_text[:200],
-                        command=combined,
-                        stdout="skipped: docker push not supported in env2 sandbox (no registry credentials)",
-                        stderr="",
-                        exit_code=0,
-                        duration_ms=0,
-                        status="success",
-                        started_at=ts,
-                        finished_at=ts,
+                    self._skipped_step(
+                        i,
+                        step_text[:200],
+                        "skipped: docker push not supported in env2 sandbox (no registry credentials)"
+                        + f" | not run: {combined[:300]}",
                     )
                 )
                 continue
@@ -827,19 +851,13 @@ class ImageStrategy(BaseFixStrategy):
                     "MESSAGE",
                     f"   ⏭ Step {i} skipped — {hallucination_reason[:200]}",
                 )
-                ts = utcnow()
+                # Not run, so recorded as skipped with no command: a step
+                # that never executed must not count as the edit.
                 results.append(
-                    StepResult(
-                        step_num=i,
-                        action=step_text[:200],
-                        command=combined,
-                        stdout=f"skipped: {hallucination_reason}",
-                        stderr="",
-                        exit_code=0,
-                        duration_ms=0,
-                        status="success",
-                        started_at=ts,
-                        finished_at=ts,
+                    self._skipped_step(
+                        i,
+                        step_text[:200],
+                        f"skipped: {hallucination_reason}" + f" | not run: {combined[:300]}",
                     )
                 )
                 continue
@@ -894,6 +912,12 @@ class ImageStrategy(BaseFixStrategy):
             timeout = self._timeout_for(combined)
             self._emit(ctx, "MESSAGE", f"   ⏱ Timeout: {timeout}s (chosen based on command shape)")
 
+            # An in-place edit of the Dockerfile exits 0 whether or not it
+            # matched anything. Hash the file around it so an edit that
+            # changed nothing is reported as such, not as a landed edit.
+            edits_dockerfile = bool(_SED_IN_PLACE_RE.search(combined)) and _real_df in combined
+            digest_before = self._file_digest(executor, _real_df) if edits_dockerfile else None
+
             # Dispatch
             try:
                 cmd_result = executor.run_command(combined, working_directory=wd, timeout_s=timeout)
@@ -923,6 +947,19 @@ class ImageStrategy(BaseFixStrategy):
             # any error (image already exists is exit 0 for tag, exit 0 for build
             # even on cached rebuild). Trivy exits 0 with vulns unless --exit-code
             # is set, so raw exit 0 means "scan produced output" not "no vulns".
+            if cmd_result.exit_code == 0 and digest_before is not None:
+                if self._file_digest(executor, _real_df) == digest_before:
+                    reason = (
+                        f"edit changed nothing: the text it replaces is not in {_real_df} "
+                        "(the plan was written against a different version of the file)"
+                    )
+                    self._emit(ctx, "ERROR", f"   ⚠ Step {i}: {reason}")
+                    results.append(
+                        self._skipped_step(
+                            i, step_text[:200], f"no-op: {reason} | ran: {combined[:300]}"
+                        )
+                    )
+                    continue
             if cmd_result.exit_code == 0:
                 self._emit(
                     ctx,
@@ -1001,6 +1038,29 @@ class ImageStrategy(BaseFixStrategy):
 
             rescan_badge = " ✨ RE-SCAN" if is_rescan else ""
             self._emit(ctx, "MESSAGE", f"→ Test {i}/{len(raw_tests)}: {test_name}{rescan_badge}")
+
+            # ----------------------------------------------------------------
+            # Authoritative re-scan (fail-closed) — replaces SA-3's command.
+            #
+            # For trivy-image × 4 variants, SA-4 builds the re-scan from the
+            # finding: `trivy image --format json --quiet --scanners vuln
+            # <image:tag>` with JSON parsed and filtered to the specific
+            # CVE. No `|| true`, no pipes. See strategies/rescan_builder.py
+            # for the full rationale (same bug pattern as the SAST path).
+            # ----------------------------------------------------------------
+            if is_rescan:
+                _source = (ctx.issue or {}).get("source") or ""
+                if rescan_builder.is_supported(_source):
+                    results.append(
+                        self._run_authoritative_rescan(
+                            ctx=ctx,
+                            executor=executor,
+                            test_name=test_name,
+                            emitted_command=command,
+                            emitted_expected=expected,
+                        )
+                    )
+                    continue
 
             # Normalize method to the Literal set ValidationResult expects.
             method_norm = _normalize_method(method)
@@ -1109,6 +1169,24 @@ class ImageStrategy(BaseFixStrategy):
                         is_rescan=is_rescan,
                     )
                 )
+
+        # The scanner is the judge whether or not SA-3 asked for it: without
+        # a re-scan the run would be decided by SA-3's own text assertions.
+        if self.uses_authoritative_rescan(ctx) and not any(r.is_rescan for r in results):
+            self._emit(
+                ctx,
+                "MESSAGE",
+                "→ Authoritative re-scan (added by SA-4: the plan had no scanner re-scan)",
+            )
+            results.append(
+                self._run_authoritative_rescan(
+                    ctx=ctx,
+                    executor=executor,
+                    test_name="Authoritative re-scan (SA-4)",
+                    emitted_command="",
+                    emitted_expected="",
+                )
+            )
 
         rescan_count = sum(1 for r in results if r.is_rescan)
         passed_count = sum(1 for r in results if r.passed)
@@ -1264,6 +1342,17 @@ class ImageStrategy(BaseFixStrategy):
     # ==================================================================
     # Helpers
     # ==================================================================
+    @staticmethod
+    def _file_digest(executor: RemoteExecutor, path: str) -> str | None:
+        """sha256 of a file on the target, or None if it cannot be read."""
+        quoted = "'" + path.replace("'", "'\\''") + "'"
+        try:
+            r = executor.run_command(f"sha256sum -- {quoted}", timeout_s=30)
+        except (RemoteExecError, CommandTimeoutError):
+            return None
+        token = ((r.stdout or "").split() or [""])[0]
+        return token if r.exit_code == 0 and re.fullmatch(r"[0-9a-f]{64}", token) else None
+
     @staticmethod
     def _skipped_step(step_num: int, action: str, reason: str) -> StepResult:
         ts = utcnow()

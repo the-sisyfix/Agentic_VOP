@@ -29,6 +29,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from ...models import LLMRemediationOutput
+from ..fixer.strategies import rescan_builder
 from ..llm import get_chat_llm
 
 
@@ -39,6 +40,7 @@ def _find_replay_candidate(
     sb: Any,
     check_id: str,
     resource_type: str | None,
+    min_judge_version: int | None = None,
 ) -> dict | None:
     """Query remediation_kb for a direct-replay candidate.
 
@@ -69,6 +71,11 @@ def _find_replay_candidate(
     # Add resource_type filter if available
     if resource_type:
         query = query.eq("resource_type", resource_type)
+    # For scanners SA-4 judges itself, replay only recipes the current
+    # fail-closed judge proved. Older entries stay in the table (audit) but
+    # are never replayed as "proven"; SA-3 plans those findings fresh.
+    if min_judge_version is not None:
+        query = query.gte("judge_version", min_judge_version)
 
     resp = query.execute()
     rows = resp.data or []
@@ -300,7 +307,12 @@ def try_kb_replay(
 
     # 2. Query KB for a replay candidate
     try:
-        candidate = _find_replay_candidate(sb, check_id, resource_type)
+        candidate = _find_replay_candidate(
+            sb,
+            check_id,
+            resource_type,
+            min_judge_version=rescan_builder.kb_judge_requirement(issue.get("source") or ""),
+        )
     except Exception:  # noqa: BLE001, S110
         return None, None
 

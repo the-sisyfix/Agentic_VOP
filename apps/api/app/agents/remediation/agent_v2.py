@@ -35,6 +35,7 @@ from langchain_core.tools import tool as langchain_tool
 
 from ...models import LLMRemediationOutput
 from ..llm import get_chat_llm
+from ..fixer.strategies import rescan_builder
 from .tools.budget import AgentBudget
 from .tools.url_fetch import fetch_url
 from .tools.web_search import web_search
@@ -74,6 +75,228 @@ _RESERVE_CALLS_FOR_VERIFICATION = 5
 # =============================================================================
 # Prompt loading
 # =============================================================================
+
+
+def _target_lines_note(source: str, issue: dict) -> str | None:
+    """Where this finding is (semgrep / serverless). Information only, no edit rule.
+
+    One rule can match several lines in a file and each match is its own
+    finding; SA-4 judges this finding by the code at these lines. None for
+    other scanners or when the scanner reported no line range.
+    """
+    if not rescan_builder.supports_fingerprints(source or ""):
+        return None
+    rng = issue.get("file_line_range") if isinstance(issue, dict) else None
+    if not (
+        isinstance(rng, (list, tuple)) and len(rng) == 2 and all(isinstance(v, int) for v in rng)
+    ):
+        return None
+    a, b = rng
+    where = f"line {a}" if a == b else f"lines {a}-{b}"
+    return (
+        f"The scanner reported this finding at {where} of {issue.get('file_path') or 'the file'}. "
+        f"Other matches of the same rule in this file are separate findings. SA-4 judges "
+        f"this fix by whether the code at {where} still matches the rule."
+    )
+
+
+def _authoritative_rescan_note(target: str) -> str:
+    """Re-scan guidance for scanners SA-4 judges itself (semgrep, serverless, trivy-fs).
+
+    SA-4 rebuilds the re-scan from the finding and judges it fail-closed
+    (fixer/strategies/rescan_builder.py), so the plan's re-scan is a record
+    of intent, not the judge. This keeps SA-3 from teaching the masked
+    `| grep -c ... || true` shape, which hid scanner crashes as passes.
+    """
+    return (
+        f"SA-4 runs the authoritative re-scan itself: it rebuilds this command from the "
+        f"finding (real rule file, the edited file, JSON output) and passes only when the "
+        f"specific {target} that fired no longer appears on that target. Other findings "
+        f"may still fire and do not block the fix. Emit exactly one validation_test whose "
+        f"command is rescan_command verbatim, with expected='0 matches of <{target}>'. "
+        f"Never pipe it to grep and never append `|| true`: both hide a crashed scanner "
+        f"as a pass.\n\n"
+        f"For any other absence check, use #VERIFY_ABSENT, or `! grep -qF '<literal>' <file>`. "
+        f"A bare `grep '<literal>' <file>` exits 1 when the literal is gone, which is the "
+        f"success case, so it reports a correct fix as failed. Use grep -F for literals: "
+        f"brackets, dots and parentheses are regex syntax otherwise."
+    )
+
+
+# =============================================================================
+# Container-image findings (trivy-image / grype-image / snyk-container)
+# =============================================================================
+# Facts copied from the scanner's own record of the finding. Field names are
+# Trivy's; other image scanners fall back to the issue's package block.
+# Trivy's JSON names and the scan server's normalized snake_case names.
+_IMAGE_FACT_KEYS = {
+    "PkgName": "package",
+    "pkg_name": "package",
+    "InstalledVersion": "installed_version",
+    "installed_version": "installed_version",
+    "FixedVersion": "fixed_version",
+    "fixed_version": "fixed_version",
+    "Status": "fix_status",
+    "status": "fix_status",
+    "VendorIDs": "vendor_advisories",
+    "Target": "scan_target",
+    "target": "scan_target",
+}
+
+
+def _image_finding_facts(sb_pub, issue: dict) -> dict | None:
+    """What the scanner recorded about this finding: package, installed and fixed version.
+
+    Read from the raw finding (read-only). None when there is nothing to report.
+    """
+    facts: dict[str, Any] = {}
+    raw_id = issue.get("raw_finding_id") if isinstance(issue, dict) else None
+    if raw_id is not None and sb_pub is not None:
+        try:
+            rows = (
+                sb_pub.table("raw_findings").select("raw").eq("id", raw_id).limit(1).execute().data
+                or []
+            )
+            raw = (rows[0] or {}).get("raw") if rows else None
+        except Exception:  # noqa: BLE001
+            raw = None
+        if isinstance(raw, dict):
+            for src, dst in _IMAGE_FACT_KEYS.items():
+                if raw.get(src) and dst not in facts:
+                    facts[dst] = raw[src]
+    pkg = issue.get("package") if isinstance(issue, dict) else None
+    if isinstance(pkg, dict):
+        facts.setdefault("package", pkg.get("name"))
+        facts.setdefault("installed_version", pkg.get("version"))
+    facts = {k: v for k, v in facts.items() if v}
+    return facts or None
+
+
+def _image_cve_packages(issue: dict) -> list[str] | None:
+    """Every package in the target image that carries this finding's CVE right now.
+
+    One CVE usually ships in several binary packages (libc6 and libc-bin), but
+    a finding names only one; SA-4 judges the CVE across the whole image.
+    Read-only: the same trivy scan SA-4 judges with, run on the fix target.
+    None when it cannot be determined (SA-3 then plans from the finding alone).
+    """
+    source = issue.get("source") or ""
+    cve = issue.get("source_vuln_id") or ""
+    if not (rescan_builder.is_supported(source) and rescan_builder.image_ref_for(source)):
+        return None
+    try:
+        from ..fixer.config import load_config_from_settings  # noqa: PLC0415
+        from ..fixer.orchestrator import _resolve_target_instance_id  # noqa: PLC0415
+        from ..fixer.tools.remote_exec import RemoteExecutor  # noqa: PLC0415
+
+        plan = rescan_builder.build(source=source, source_vuln_id=cve, file_path=None)
+        cfg = load_config_from_settings()
+        instance = _resolve_target_instance_id(cfg, source)
+        if not instance:
+            return None
+        ex = RemoteExecutor(instance, region=cfg.aws_region, config=cfg)
+        r = ex.run_command(plan.command, timeout_s=600)
+    except Exception:  # noqa: BLE001
+        return None
+    report = rescan_builder.parse_trivy_image_report(r.stdout or "", r.stderr or "", r.exit_code)
+    if isinstance(report, str) or report[0] == 0:
+        return None
+    return [
+        f"{m.package} {m.installed_version} (fixed in {m.fixed_version or 'no published fix'})"
+        for m in report[2]
+    ]
+
+
+def container_image_execution_context(issue: dict, facts: dict | None = None) -> dict:
+    """How a container-image finding is fixed: change the image's build, then rebuild.
+
+    The fix shape follows from where the vulnerable package comes from, which
+    SA-3 reads from the actual Dockerfile (pre-fetched as ground truth) and
+    the scanner's facts. No fix is prescribed per lab or per CVE.
+    """
+    dockerfile = issue.get("file_path") or ""
+    base = dockerfile.rsplit("/", 1)[-1].lower()
+    if not (
+        dockerfile.startswith("/")
+        and (base.startswith("dockerfile") or base.endswith(".dockerfile"))
+    ):
+        # Not a Dockerfile (e.g. an image ref mangled into a path): lab default.
+        dockerfile = "/opt/vuln-labs/infra-lab/Dockerfile"
+        build_dir = dockerfile.rsplit("/", 1)[0]
+    else:
+        build_dir = issue.get("working_directory") or dockerfile.rsplit("/", 1)[0]
+    # Same resolver SA-4 uses for backup, rebuild, rollback and the re-scan.
+    image_ref = (
+        rescan_builder.image_ref_for(issue.get("source") or "", issue.get("resource_name"))
+        or "<unknown image: SA-4 will refuse this finding>"
+    )
+    ctx: dict[str, Any] = {
+        "target_type": "container_image",
+        "fix_approach": (
+            "Fix the image's build, then rebuild it. Decide HOW from the Dockerfile content "
+            "(given as GROUND TRUTH) and scanner_finding:\n"
+            "1. The Dockerfile installs the package with a version pin (e.g. 'pkg=1.2-3'): remove "
+            "the pin so the package manager installs the current patched build.\n"
+            "2. The Dockerfile does not install the package (it is inherited from the base "
+            "image): add an upgrade of it in a RUN line right after the final FROM line, using "
+            "the image's package manager (Debian/Ubuntu: 'apt-get update && apt-get install -y "
+            "--only-upgrade <pkg> ...'; Alpine: 'apk upgrade --no-cache <pkg>'; RHEL family: "
+            "'dnf -y upgrade <pkg>' or 'yum -y update <pkg>'). For a language package (pip, npm, "
+            "jar), raise its version where the Dockerfile installs it to at least fixed_version.\n"
+            "3. Or move FROM to a base image tag whose OS release ships fixed_version. A newer "
+            "application version on the same OS release does not change OS packages.\n"
+            "fixed_version is the MINIMUM safe version, not an install target. Debian and "
+            "Ubuntu mirrors keep only the newest build of each package, so pinning an exact "
+            "older build (pkg=<fixed_version>) usually fails with 'version not found'. Get a "
+            "version >= fixed_version by removing the pin or with --only-upgrade.\n"
+            "Do not invent edits the Dockerfile does not support: only change lines that exist.\n"
+            "If fix_status is not 'fixed' or there is no fixed_version, no patched package is "
+            "published; say so in the package rather than claiming a fix.\n"
+            "Rebuild with docker build --no-cache so the change actually lands in the image."
+        ),
+        "cve_scope": (
+            "SA-4 judges the CVE across the whole rebuilt image: it is fixed only when NO package "
+            "still carries it. Packages built from the same source package (e.g. libc6 and "
+            "libc-bin from glibc) usually share a CVE; upgrade them together. "
+            "scanner_finding.packages_with_this_cve, when present, lists every package in the "
+            "image that carries it now: the fix must cover all of them."
+        ),
+        "dockerfile_path": dockerfile,
+        "build_directory": build_dir,
+        "image_ref": image_ref,
+        "rebuild_command": f"cd {build_dir} && docker build --no-cache -t {image_ref} .",
+        "rescan_command": f"trivy image --scanners vuln {image_ref}",
+        "rescan_filter_note": (
+            "SA-4 runs the authoritative re-scan itself on the rebuilt local image and passes "
+            "only when this CVE is gone from every package. Emit exactly one validation_test "
+            "with is_rescan=true whose command is rescan_command, with expected='0 packages "
+            "carry <CVE>'. Never pipe it to grep and never append `|| true`: both hide a "
+            "crashed scanner as a pass."
+        ),
+        "remediation_steps_rules": (
+            "remediation_steps contain only the fix: backup, Dockerfile edit (sed), docker "
+            "build. Put checks in validation_tests. Keep inserted Dockerfile lines free of "
+            "'rm' cleanup: SA-4's safety gate refuses any command containing 'rm -rf'."
+        ),
+        "prohibited_commands": [
+            "apt-get / yum / dnf / apk run on the host (the fix goes into the Dockerfile)",
+            "edits to /etc/ or /usr/ on the host",
+            "docker push (no registry credentials on the fix target)",
+            "`| grep -c ... || true` as a re-scan or verify step (it hides a crashed scanner as a pass)",
+            "expecting zero total vulnerabilities (other CVEs in the image are separate findings)",
+        ],
+    }
+    if facts:
+        ctx["scanner_finding"] = facts
+    # connection_registry's free-text `fix_pattern` is deliberately NOT passed:
+    # it is a hand-written per-lab recipe ("remove the pin", "ONLY use tag X")
+    # that overrides what the Dockerfile and the scanner actually say. The
+    # registry supplies paths; the fix follows from the facts.
+    if issue.get("pkg_name_filter"):
+        ctx["pkg_name_filter"] = issue["pkg_name_filter"]
+    return ctx
+
+
 def _load_prompt_v2(sb_pub) -> dict:
     """Load the v2.0 (AGENTIC) sub-agent-3 prompt. Both v1.4 (hybrid) and
     v2.0 (agent) are active in prompt_db — select by version explicitly."""
@@ -776,90 +999,24 @@ def run_agentic_planner(
     # category gets the same context automatically.
     source = (issue.get("source") or "").lower()
     if "trivy-image" in source or "snyk-container" in source or "grype-image" in source:
-        # Per-lab metadata (populated upstream by planner_demo from
-        # connection_registry.metadata). Same block handles all image
-        # scanners; each lab gets its own paths + fix_pattern via the
-        # registry, so this file has NO per-lab hardcoding.
-        #
-        # Fallback to infra-lab defaults ONLY when the registry has no row
-        # for this scanner (real deploys always register the scanner —
-        # fallback exists so a fresh dev checkout with no registry doesn't
-        # break at pre-flight).
-        _reg_dockerfile = issue.get("file_path")
-        _reg_build_dir = issue.get("working_directory")
-        _reg_image_ref = issue.get("resource_name") or ""
-        _reg_fix_pattern = issue.get("fix_pattern") or ""
-        _reg_pkg_filter = issue.get("pkg_name_filter") or ""
-
-        _dockerfile_path = _reg_dockerfile or "/opt/vuln-labs/infra-lab/Dockerfile"
-        _build_directory = _reg_build_dir or "/opt/vuln-labs/infra-lab"
-        _image_ref = _reg_image_ref or "vuln-lab-image:latest"
-
-        user_payload["execution_context"] = {
-            "target_type": "container_image",
-            # Prefer the per-scanner fix_pattern from connection_registry — it
-            # encodes the CORRECT fix shape for THIS lab (apt-unpin for infra,
-            # FROM-bump for java tomcat, pip-upgrade for python). Falls back
-            # to the generic apt-unpin advice only if no pattern is registered.
-            "fix_approach": _reg_fix_pattern
-            or (
-                "Edit the Dockerfile to REMOVE the vulnerable package version pin entirely "
-                "(e.g. change 'openssl=1.1.1f-1ubuntu2' to just 'openssl'). "
-                "This lets apt-get install the latest available patched version at build time. "
-                "Do NOT specify a target version — just remove the =X.Y.Z pin. "
-                "Then rebuild with docker build --no-cache."
+        # Paths come from connection_registry (set upstream by planner_demo);
+        # the fix shape follows from the Dockerfile and the scanner's facts.
+        _facts = _image_finding_facts(sb_pub, issue)
+        _pkgs = _image_cve_packages(issue)
+        if _pkgs:
+            _facts = {**(_facts or {}), "packages_with_this_cve": _pkgs}
+        user_payload["execution_context"] = container_image_execution_context(issue, _facts)
+        emit_fn(
+            run_id,
+            "sub-agent-3",
+            "MESSAGE",
+            "🧾 Scanner facts for SA-3: "
+            + (
+                ", ".join(f"{k}={v}" for k, v in _facts.items() if k != "vendor_advisories")
+                if _facts
+                else "none recorded (planning from the Dockerfile only)"
             ),
-            "dockerfile_path": _dockerfile_path,
-            "build_directory": _build_directory,
-            "image_ref": _image_ref,
-            "rebuild_command": (
-                f"cd {_build_directory} && docker build --no-cache -t {_image_ref} ."
-            ),
-            "sed_pattern_example": (f"sed -i 's/<pkg>=<any_version>/<pkg>/' {_dockerfile_path}"),
-            "rescan_command": (
-                f"trivy image {_image_ref} --scanners vuln --severity HIGH,CRITICAL --format json"
-            ),
-            "rescan_target": (
-                f"{_image_ref} (the rebuilt image — NOT the base image tag it inherits from)"
-            ),
-            "validation_guidance": (
-                "IMPORTANT: The re-scan validation must check for the ABSENCE of the SPECIFIC CVE being fixed, "
-                "NOT for zero total vulnerabilities. The image has OTHER packages with their own CVEs — "
-                "fixing one CVE does not make the entire image vuln-free. "
-                "Use a command like: trivy image vuln-lab-image:latest --format json 2>&1 | grep -c '<CVE_ID>' || true "
-                "with expected='0' (zero occurrences of that specific CVE). "
-                "Do NOT use expected='\"Vulnerabilities\": []' — that will always fail on a multi-package image."
-            ),
-            "rescan_exit_code_note": (
-                "CRITICAL SHELL SEMANTICS: grep -c returns exit code 1 when match count is 0 "
-                "(i.e. when the CVE is GONE — the desired outcome). This will cause the execution "
-                "engine to treat a SUCCESSFUL fix as a failure. You MUST append '|| true' to any "
-                "grep -c command so the exit code is always 0. The validation engine checks the "
-                "OUTPUT value (expecting '0'), not the exit code. "
-                "Correct:  trivy image ... --format json 2>&1 | grep -c 'CVE-xxx' || true "
-                "Wrong:    trivy image ... --format json | grep -c 'CVE-xxx'"
-            ),
-            "remediation_steps_rules": (
-                "Do NOT put the re-scan/validation command in remediation_steps. "
-                "remediation_steps should contain ONLY actionable fix commands: "
-                "backup, sed edit, docker build, verify edit (grep Dockerfile). "
-                "The re-scan belongs EXCLUSIVELY in validation_tests with is_rescan=true."
-            ),
-            "prohibited_commands": [
-                "sudo reboot",
-                "apt-get install on host",
-                "edits to /etc/ or /usr/ on host",
-                "specifying a fixed version number in sed (just remove the pin)",
-                "expecting zero total vulnerabilities in validation (check only the specific CVE)",
-                "grep -c without || true (grep returns exit 1 on zero matches, which breaks execution)",
-            ],
-        }
-        # Python-lab specific: registry can list which pip package names in
-        # the Dockerfile are in scope for this scanner. When present, SA-3
-        # scopes edits to those packages only (avoids touching OS packages
-        # like gcc-8-base that aren't in the Dockerfile).
-        if _reg_pkg_filter:
-            user_payload["execution_context"]["pkg_name_filter"] = _reg_pkg_filter
+        )
     elif "trivy-os" in source or "tenable" in source or "qualys" in source or "rapid7" in source:
         user_payload["execution_context"] = {
             "target_type": "host_os",
@@ -919,13 +1076,7 @@ def run_agentic_planner(
                 "the package manager installs the latest available."
             ),
             "rescan_command": "trivy fs {working_directory} --scanners vuln --format json",
-            "rescan_filter_note": (
-                "The re-scan must check for the ABSENCE of the specific CVE that fired, "
-                "NOT for zero total vulnerabilities. Other packages in the same manifest "
-                "may still have CVEs. Use: "
-                "trivy fs {working_directory} --scanners vuln --format json 2>&1 | "
-                "grep -c '<CVE_ID>' || true with expected='0'."
-            ),
+            "rescan_filter_note": _authoritative_rescan_note("CVE"),
             "edit_guidance": (
                 "PREFERRED: use the #EDIT_FILE structured tool for manifest edits. "
                 "The old_text is the vulnerable version pin (e.g., 'flask==1.0') and "
@@ -986,7 +1137,7 @@ def run_agentic_planner(
                 "pip install (do NOT install packages — just edit the manifest pin; pip 20.0.2 on env2 does not support --dry-run)",
                 "pip download (not supported reliably on pip 20.0.2)",
                 "apt-get / yum (not an OS package vulnerability)",
-                "grep -c without || true (grep returns exit 1 on zero matches)",
+                "`| grep -c ... || true` as a re-scan or verify step (it hides a crashed scanner as a pass)",
                 "rm or unlink on manifest files (edit in place, never delete)",
             ],
         }
@@ -1014,14 +1165,7 @@ def run_agentic_planner(
                     "semgrep scan --config /opt/vuln-labs/results/serverless-rules.yaml "
                     "{file_path} --json --no-git-ignore"
                 ),
-                "rescan_filter_note": (
-                    "The re-scan must check for ABSENCE of the specific rule_id that fired. "
-                    "Use: semgrep scan --config /opt/vuln-labs/results/serverless-rules.yaml "
-                    "{file_path} --json --no-git-ignore 2>&1 | grep -c '<rule_id>' || true "
-                    "with expected='0'.\n\n"
-                    "CRITICAL: --config takes a FILE PATH "
-                    "(/opt/vuln-labs/results/serverless-rules.yaml), NOT a dotted rule ID."
-                ),
+                "rescan_filter_note": _authoritative_rescan_note("rule_id"),
                 "edit_guidance": (
                     "USE sed -i FOR ALL EDITS on .tf files. IaC strategy runs your steps as "
                     "shell commands only — it does NOT interpret #EDIT_FILE or #VERIFY_ABSENT "
@@ -1030,9 +1174,8 @@ def run_agentic_planner(
                     "Preferred sed pattern:\n"
                     '  sed -i \'s|DB_PASSWORD *= *"[^"]*"|DB_PASSWORD = var.db_password|\' '
                     "/opt/vuln-labs/serverless-lab/main.tf\n"
-                    "Verify with:\n"
-                    "  grep -c 'DB_PASSWORD.*=.*\"' /opt/vuln-labs/serverless-lab/main.tf || true "
-                    "(expected 0 hardcoded assignments)."
+                    "Verify the literal is gone with (exits 0 only when it is absent):\n"
+                    "  ! grep -qE 'DB_PASSWORD *= *\"' /opt/vuln-labs/serverless-lab/main.tf"
                 ),
                 "structural_constraint": (
                     "Step order MUST be: "
@@ -1081,18 +1224,7 @@ def run_agentic_planner(
                     "semgrep scan --config /opt/vuln-labs/results/serverless-rules.yaml "
                     "{file_path} --json --no-git-ignore"
                 ),
-                "rescan_filter_note": (
-                    "The re-scan must check for the ABSENCE of the specific rule_id that fired, "
-                    "NOT for zero total findings. Other rules may still fire on the same file. "
-                    "Use: semgrep scan --config /opt/vuln-labs/results/serverless-rules.yaml "
-                    "{file_path} --json --no-git-ignore 2>&1 | grep -c '<rule_id>' || true "
-                    "with expected='0'.\n\n"
-                    "CRITICAL: --config takes a FILE PATH "
-                    "(/opt/vuln-labs/results/serverless-rules.yaml), NOT a dotted rule ID "
-                    "(e.g. opt.vuln-labs.results.serverless-hardcoded-secret). Passing the "
-                    "rule ID makes semgrep exit 7 with 'unable to find a config' — the "
-                    "re-scan then always 'fails' and rolls back an otherwise-successful fix."
-                ),
+                "rescan_filter_note": _authoritative_rescan_note("rule_id"),
                 "syntax_check": "python3 -m py_compile {file_path}",
                 "edit_guidance": (
                     "PREFERRED: use the #EDIT_FILE structured tool for ALL source-code edits. "
@@ -1174,7 +1306,7 @@ def run_agentic_planner(
                     "pip install (fix the source code, not dependencies)",
                     "aws lambda update-function-code (deploy belongs to CI/CD)",
                     "cat >> file (APPEND leaves the vulnerable code in place — use #EDIT_FILE)",
-                    "grep -c without || true (grep returns exit 1 on zero matches)",
+                    "`| grep -c ... || true` as a re-scan or verify step (it hides a crashed scanner as a pass)",
                     "rm or unlink on source files (edit in place, never delete)",
                     "semgrep --config <dotted.rule.id> (--config takes a FILE PATH like "
                     "/opt/vuln-labs/results/serverless-rules.yaml, not the rule ID)",
@@ -1194,16 +1326,10 @@ def run_agentic_planner(
             ),
             "file_base_path": "/opt/vuln-labs/appsec-lab",
             "rescan_command": (
-                "semgrep scan --config /opt/vuln-labs/appsec-lab/semgrep-rules.yaml "
+                "semgrep scan --config /opt/vuln-labs/results/semgrep-rules.yaml "
                 "{file_path} --json --no-git-ignore"
             ),
-            "rescan_filter_note": (
-                "The re-scan must check for the ABSENCE of the specific rule_id that fired, "
-                "NOT for zero total findings. Other rules may still fire on the same file. "
-                "Use: semgrep scan --config /opt/vuln-labs/appsec-lab/semgrep-rules.yaml "
-                "{file_path} --json --no-git-ignore 2>&1 | grep -c '<rule_id>' || true "
-                "with expected='0'."
-            ),
+            "rescan_filter_note": _authoritative_rescan_note("rule_id"),
             "syntax_check": "python3 -m py_compile {file_path}",
             "edit_guidance": (
                 "PREFERRED: use the #EDIT_FILE structured tool for ALL source-code edits. "
@@ -1335,10 +1461,16 @@ def run_agentic_planner(
                 "sudo reboot",
                 "apt-get / yum (not a package vulnerability)",
                 "pip install (fix the source code, not dependencies)",
-                "grep -c without || true (grep returns exit 1 on zero matches)",
+                "`| grep -c ... || true` as a re-scan or verify step (it hides a crashed scanner as a pass)",
                 "rm or unlink on source files (edit in place, never delete)",
             ],
         }
+
+    # Semgrep-based scanners: tell SA-3 where the scanner reported this finding.
+    # Information only — how to fix it is SA-3's call; SA-4 judges the result.
+    _target = _target_lines_note(source, issue)
+    if _target and isinstance(user_payload.get("execution_context"), dict):
+        user_payload["execution_context"]["target_lines"] = _target
 
     # --- Pre-fetch target file content into turn-1 context (GROUND TRUTH) ---
     # Toggle: SA3_DISABLE_FILE_FETCH=true to skip (falls back to legacy blind
@@ -1392,8 +1524,29 @@ def run_agentic_planner(
                             )
                         )
                     ]
-            except Exception:  # noqa: BLE001, S110
-                pass  # LLM will work without file pre-inject
+                    emit_fn(
+                        run_id,
+                        "sub-agent-3",
+                        "MESSAGE",
+                        f"📄 Ground truth: read {file_path_hint} from the fix target "
+                        f"({prefetch.get('content_length', 0)} chars{trunc_note})",
+                    )
+                else:
+                    emit_fn(
+                        run_id,
+                        "sub-agent-3",
+                        "MESSAGE",
+                        f"⚠ Ground truth: {file_path_hint} not found on the fix target — "
+                        "planning without the file's content",
+                    )
+            except Exception as _fe:  # noqa: BLE001
+                emit_fn(
+                    run_id,
+                    "sub-agent-3",
+                    "MESSAGE",
+                    f"⚠ Ground truth: could not read {file_path_hint} "
+                    f"({type(_fe).__name__}: {str(_fe)[:150]}) — planning without it",
+                )
 
     # --- Knowledge Base injection (few-shot from proven fixes) ---
     kb_context_msg: list[Any] = []
@@ -1407,7 +1560,9 @@ def run_agentic_planner(
             or issue.get("cve_id")
             or (issue.get("source_raw") or {}).get("check_id")
         )
-        kb_examples = retrieve_examples(sb_pub, check_id=check_id, family=family)
+        kb_examples = retrieve_examples(
+            sb_pub, check_id=check_id, family=family, source=issue.get("source")
+        )
         if kb_examples:
             kb_text = format_examples_for_agentic_prompt(kb_examples)
             if kb_text:
