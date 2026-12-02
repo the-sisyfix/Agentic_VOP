@@ -50,6 +50,29 @@ def ensure_results_dir():
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
+def _code_fingerprint(path, start, end):
+    """SHA-256 of a finding's matched lines, whitespace-collapsed.
+
+    Identifies one finding among several matches of the same rule, stable
+    across line shifts, without storing the code (which may be a secret).
+    MUST stay identical to apps/api/.../rescan_builder.code_fingerprint.
+    Returns None when the lines cannot be read.
+    """
+    import hashlib
+
+    try:
+        if not path or not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        if end > len(lines):
+            return None
+        text = " ".join(" ".join(lines[start - 1 : end]).split())
+        return hashlib.sha256(text.encode()).hexdigest()
+    except Exception:
+        return None
+
+
 def run_checkov():
     """Run Checkov and cache only the 3 key findings (1 per resource type)."""
     TARGET_CHECKS = {
@@ -197,6 +220,11 @@ def run_semgrep():
                     "start_line": r.get("start", {}).get("line"),
                     "end_line": r.get("end", {}).get("line"),
                     "metadata": r.get("extra", {}).get("metadata", {}),
+                    "code_fingerprint": _code_fingerprint(
+                        r.get("path"),
+                        r.get("start", {}).get("line"),
+                        r.get("end", {}).get("line"),
+                    ),
                 }
             )
 
@@ -606,6 +634,11 @@ def run_serverless_semgrep():
                     "start_line": r.get("start", {}).get("line"),
                     "end_line": r.get("end", {}).get("line"),
                     "metadata": r.get("extra", {}).get("metadata", {}),
+                    "code_fingerprint": _code_fingerprint(
+                        r.get("path"),
+                        r.get("start", {}).get("line"),
+                        r.get("end", {}).get("line"),
+                    ),
                 }
             )
 

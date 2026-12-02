@@ -15,11 +15,14 @@ Two entry points:
 
 from __future__ import annotations
 
+import re
+
 from datetime import datetime
 from typing import Any
 
 from ...leases import LeaseTimeout, hold_lease
 from .config import FixerConfig, load_config_from_settings
+from .finding_identity import IDENTITY_CACHE, load_scan_context
 from .models import (
     FixContext,
     StrategyOutcome,
@@ -224,6 +227,24 @@ def _select_strategy_key(
     if family in ("public_exposure", "network_exposure"):
         return "iac"
     return "iac"  # Default to IaC for unknown shapes (matches historical behavior)
+
+
+# Commands that change the target. Used by the no-edit-no-fix guard for steps
+# a strategy did not explicitly flag `mutating`. Matches the command that
+# actually ran, so a read-only verify step cannot satisfy it.
+_MUTATING_COMMAND_RE = re.compile(
+    r"\b(?:"
+    r"sed\s+(?:-\S+\s+)*(?:-\w*i\w*|--in-place)|"
+    r"terraform\s+apply|"
+    r"docker\s+(?:build|tag)|"
+    r"(?:apt|apt-get)\s+(?:-\S+\s+)*(?:install|upgrade|dist-upgrade)|"
+    r"(?:yum|dnf)\s+(?:-\S+\s+)*(?:install|update|upgrade)|"
+    r"pip3?\s+install|"
+    r"npm\s+(?:install|update|ci)|"
+    r"patch\s+-"
+    r")\b",
+    re.IGNORECASE,
+)
 
 
 # =============================================================================
@@ -520,6 +541,18 @@ def _run_fixer_locked(
     )
 
     # 7. Build ctx + strategy instance
+    # Finding identity for semgrep-family findings the scan source did not
+    # fingerprint: read-only lookup of the scan's own rows (finding_identity).
+    scan_ctx = (
+        None
+        if _scan_fingerprint(raw)
+        else load_scan_context(
+            sb,
+            issue_row.get("raw_finding_id"),
+            issue_row.get("source") or "",
+            issue_row.get("source_vuln_id") or "",
+        )
+    )
     ctx = FixContext(
         fix_run_id=fix_run_id,
         package_id=package_id,
@@ -533,6 +566,11 @@ def _run_fixer_locked(
         working_directory=iac_ctx.get("working_directory"),
         resource_name=iac_ctx.get("resource_name"),
         scanner_type=iac_ctx.get("scanner_type"),
+        finding_fingerprint=_scan_fingerprint(raw)
+        or (IDENTITY_CACHE.lookup(scan_ctx.key, scan_ctx.line) if scan_ctx else None),
+        scan_finding_line=scan_ctx.line if scan_ctx else None,
+        scan_match_lines=list(scan_ctx.scan_lines) if scan_ctx else None,
+        scan_identity_key=scan_ctx.key if scan_ctx else None,
         environment=environment,  # type: ignore[arg-type]
         target_instance_id=target_instance_id,
         aws_region=cfg.aws_region,
@@ -667,7 +705,9 @@ def _run_fixer_locked(
     # NOTE: Always writes to the PUBLIC schema — the KB is a shared knowledge
     # base that feeds SA-3 across all pipelines (real + demo). The `sb` passed
     # to run_fixer may be a demo-schema client, so we use a fresh public client.
-    if outcome.status == "success":
+    # A no-change outcome proved no recipe (nothing was edited), so it is
+    # never captured.
+    if outcome.status == "success" and not outcome.no_change_required:
         try:
             from ..remediation.kb_capture import capture_successful_fix  # noqa: PLC0415
             from ...db import supabase_admin as _kb_admin  # noqa: PLC0415
@@ -690,7 +730,9 @@ def _run_fixer_locked(
         kb_source_id = (
             pathway_conf.get("kb_id") if pathway_conf.get("source") == "kb_replay" else None
         )
-        if kb_source_id:
+        # A no-change outcome never executed the recipe: it is neither a use
+        # nor a success of it.
+        if kb_source_id and not outcome.no_change_required:
             from ..remediation.kb_capture import increment_reuse_count, increment_success_count  # noqa: PLC0415
             from ...db import supabase_admin as _kb_admin_fn  # noqa: PLC0415
 
@@ -771,6 +813,76 @@ def _run_lifecycle(
             status="failed",
             error_message=preflight.blocking_reason or "pre_flight failed",
         )
+
+    # ─── Phase 3.2: Baseline re-scan (before any change) ─────────────────
+    # For findings SA-4 judges itself, re-scan BEFORE editing so the verdict
+    # is a before/after comparison rather than a one-sided "0 matches now":
+    #   present → edit; the post-edit re-scan must then show it gone.
+    #   absent  → already remediated (e.g. a sibling package fixed the same
+    #             rule in the same file). Nothing is edited or rolled back.
+    #   error   → the scanner cannot give a verdict, so no fix could be
+    #             verified. Stop before touching the target.
+    # Runs before the rewriter so an already-fixed finding costs no LLM call.
+    _health()
+    try:
+        baseline = strategy.baseline_rescan(ctx)
+    except Exception as e:  # noqa: BLE001
+        return StrategyOutcome(
+            status="failed",
+            error_message=(
+                f"baseline re-scan raised {type(e).__name__}: {str(e)[:400]} — no change was made"
+            ),
+        )
+    if baseline is not None:
+        if baseline.state == "error":
+            emit_fn(
+                ctx.agent_run_id,
+                "sub-agent-4",
+                "ERROR",
+                f"🛑 Baseline re-scan could not run cleanly — {baseline.note[:300]}. "
+                "A fix could not be verified, so none was attempted. No change made.",
+            )
+            return StrategyOutcome(
+                status="failed",
+                validation_results=[baseline.result],
+                error_message=(
+                    f"baseline re-scan gave no verdict ({baseline.note[:300]}); "
+                    "fix not attempted, target unchanged"
+                ),
+            )
+        if baseline.state == "absent":
+            emit_fn(
+                ctx.agent_run_id,
+                "sub-agent-4",
+                "MESSAGE",
+                f"✅ Already remediated — {baseline.note[:300]}. The scanner is looking "
+                "for this rule and no longer reports it, so no edit is needed. "
+                "No change made; not recorded as a reusable recipe.",
+            )
+            return StrategyOutcome(
+                status="success",
+                validation_results=[baseline.result],
+                no_change_required=True,
+            )
+        emit_fn(
+            ctx.agent_run_id,
+            "sub-agent-4",
+            "MESSAGE",
+            f"🎯 Baseline: finding present before edit ({baseline.note[:500]}). "
+            + (
+                "The post-edit re-scan must show THIS finding gone; other matches of "
+                "the rule are separate findings."
+                if baseline.instance
+                else "The post-edit re-scan must show the rule gone."
+            ),
+        )
+        if baseline.instance:
+            ctx = ctx.model_copy(update={"rescan_instance": baseline.instance})
+        if baseline.snapshot and ctx.scan_identity_key:
+            # The target was proven to be in the scanned state: remember every
+            # finding's fingerprint so sibling runs can recognise their code
+            # after this fix shifts the file.
+            IDENTITY_CACHE.store(ctx.scan_identity_key, baseline.snapshot)
 
     # ─── Phase 3.5: Pre-flight LLM rewriter ─────────────────────────────
     # Snapshot env2 (IAM identity + attached policies + terraform state) and
@@ -856,7 +968,11 @@ def _run_lifecycle(
     # This mirrors the validation phase's existing "re-scan is authoritative"
     # logic — ancillary failures don't override a passing re-scan.
     failed_step = next(
-        (r for r in step_results if r.status in ("failed", "safety_blocked")),
+        (
+            r
+            for r in step_results
+            if r.status in ("failed", "safety_blocked") and not getattr(r, "ancillary", False)
+        ),
         None,
     )
     if failed_step is not None:
@@ -927,6 +1043,35 @@ def _run_lifecycle(
     #     check failure defeats the whole point of the closed loop.
     #   - Absent a scanner re-scan (SA3 v2.4 hard rule 17 violation), fall
     #     back to strict mode: any non-rescan failure triggers rollback.
+    # Blocking gates come first: a passing re-scan proves the vulnerable
+    # pattern is gone, not that the code still works. An edit that, e.g.,
+    # introduces an undefined name is not a fix, whatever the scanner says.
+    blocking_failures = [
+        v for v in validation_results if getattr(v, "blocking", False) and not v.passed
+    ]
+    if blocking_failures:
+        emit_fn(
+            ctx.agent_run_id,
+            "sub-agent-4",
+            "ERROR",
+            f"🛑 {blocking_failures[0].test_name} failed — "
+            f"{(blocking_failures[0].comparison_note or '')[:300]}. Rolling back: "
+            "removing the vulnerable pattern by breaking the code is not a fix.",
+        )
+        rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
+        return StrategyOutcome(
+            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            step_results=step_results,
+            validation_results=validation_results,
+            rollback_results=rollback,
+            backup_reference=backup.backup_reference,
+            terraform_plan_output=plan_out,
+            error_message=(
+                f"{blocking_failures[0].test_name}: "
+                f"{(blocking_failures[0].comparison_note or '')[:500]}"
+            ),
+        )
+
     # Collect ALL re-scan tests (batch mode emits one per finding — the old
     # `next()` only picked the first, losing signal for the others).
     all_rescans = [v for v in validation_results if v.is_rescan]
@@ -1124,24 +1269,21 @@ def _run_lifecycle(
     # scenario silently marks the package `fixed` even though nothing
     # on disk changed in this run — a lie we refuse to tell.
     #
-    # Rule: at least ONE step whose action represents a MUTATING operation
-    # must carry status="success". Verifies, syntax checks, and backup
-    # steps all succeeding is NOT enough — those happen whether or not
-    # a real edit landed. We whitelist the action tags used by each
-    # strategy for actual mutations:
-    #   - code_edit / dependency: "EDIT_FILE"
-    #   - iac:                    "terraform apply" (action="apply" or command)
-    #   - image:                  "docker build" / "docker tag"
-    # Rather than hard-coding every action label, we treat ANY action
-    # containing "EDIT", "APPLY", or "BUILD" (case-insensitive) as a
-    # mutation. This stays generic across future strategies while being
-    # strict enough to catch the no-edit case.
+    # Rule: at least ONE step must have succeeded AND be a mutation. A
+    # mutation is either flagged by the strategy (StepResult.mutating, set
+    # for a structured EDIT_FILE that exited 0) or is a command that
+    # changes the target (_MUTATING_COMMAND_RE). Verify, syntax-check and
+    # backup steps succeeding is NOT enough: they pass whether or not a
+    # real edit landed. The free-text `action` label is never consulted.
     # ------------------------------------------------------------------
-    _MUTATION_MARKERS = ("edit", "apply", "build", "upgrade", "install", "patch")
-
     def _is_mutation(step) -> bool:
-        act = (getattr(step, "action", "") or "").lower()
-        return any(m in act for m in _MUTATION_MARKERS)
+        # A strategy-declared mutation (structured edit that exited 0) wins.
+        if getattr(step, "mutating", False):
+            return True
+        # Otherwise judge by the command that actually ran, never by the
+        # free-text `action` label (SA-3 writes it; "Verify the edit landed"
+        # must not count as an edit).
+        return bool(_MUTATING_COMMAND_RE.search(getattr(step, "command", "") or ""))
 
     executed_ok = [
         r for r in step_results if getattr(r, "status", "") == "success" and _is_mutation(r)
@@ -1223,6 +1365,12 @@ def _load_issue(sb: Any, issue_id: int) -> dict | None:
     resp = sb.table("issues").select("*").eq("id", issue_id).limit(1).execute()
     rows = resp.data or []
     return rows[0] if rows else None
+
+
+def _scan_fingerprint(raw: dict | None) -> str | None:
+    """Scan-time code fingerprint stamped by scan-server (semgrep / serverless)."""
+    fp = (raw or {}).get("code_fingerprint")
+    return fp if isinstance(fp, str) and len(fp) == 64 else None
 
 
 def _load_raw_finding(sb: Any, raw_finding_id: int | None) -> dict | None:

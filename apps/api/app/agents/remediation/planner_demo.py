@@ -725,9 +725,10 @@ def _plan_and_enrich(
                         image_ref = target.split("(")[0].strip() if "(" in target else target
                         if image_ref:
                             agent_issue["resource_name"] = image_ref
-                    # Inject fix_pattern so SA3 knows the correct fix shape for this image type
-                    if reg_meta.get("fix_pattern"):
-                        agent_issue["fix_pattern"] = reg_meta["fix_pattern"]
+                    # The registry's free-text `fix_pattern` (a hand-written
+                    # per-lab recipe) is not passed to SA-3: the fix follows
+                    # from the Dockerfile and the scanner's facts. See
+                    # agent_v2.container_image_execution_context.
                 except Exception as _e:  # noqa: BLE001
                     # Registry lookup failed entirely — clear mangled path so
                     # pre-flight doesn't fail on it.
@@ -801,54 +802,9 @@ def _plan_and_enrich(
         # generic prompt whether this is a container-image fix, host fix, or IaC.
         source = (issue.get("source") or "").lower()
         if "trivy-image" in source or "snyk-container" in source or "grype-image" in source:
-            payload["execution_context"] = {
-                "target_type": "container_image",
-                "fix_approach": (
-                    "Edit the Dockerfile to REMOVE the vulnerable package version pin entirely "
-                    "(e.g. change 'openssl=1.1.1f-1ubuntu2' to just 'openssl'). "
-                    "This lets apt-get install the latest available patched version at build time. "
-                    "Do NOT specify a target version — just remove the =X.Y.Z pin. "
-                    "Then rebuild with docker build --no-cache."
-                ),
-                "dockerfile_path": "/opt/vuln-labs/infra-lab/Dockerfile",
-                "build_directory": "/opt/vuln-labs/infra-lab",
-                "image_ref": "vuln-lab-image:latest",
-                "rebuild_command": "cd /opt/vuln-labs/infra-lab && docker build --no-cache -t vuln-lab-image:latest .",
-                "sed_pattern_example": "sed -i 's/<pkg>=<any_version>/<pkg>/' /opt/vuln-labs/infra-lab/Dockerfile",
-                "rescan_command": "trivy image vuln-lab-image:latest --scanners vuln --severity HIGH,CRITICAL --format json",
-                "rescan_target": "vuln-lab-image:latest (the rebuilt image, NOT ubuntu:20.04)",
-                "validation_guidance": (
-                    "IMPORTANT: The re-scan validation must check for the ABSENCE of the SPECIFIC CVE being fixed, "
-                    "NOT for zero total vulnerabilities. The image has OTHER packages with their own CVEs — "
-                    "fixing one CVE does not make the entire image vuln-free. "
-                    "Use a command like: trivy image vuln-lab-image:latest --format json 2>&1 | grep -c '<CVE_ID>' || true "
-                    "with expected='0' (zero occurrences of that specific CVE). "
-                    "Do NOT use expected='\"Vulnerabilities\": []' — that will always fail on a multi-package image."
-                ),
-                "rescan_exit_code_note": (
-                    "CRITICAL SHELL SEMANTICS: grep -c returns exit code 1 when match count is 0 "
-                    "(i.e. when the CVE is GONE — the desired outcome). This will cause the execution "
-                    "engine to treat a SUCCESSFUL fix as a failure. You MUST append '|| true' to any "
-                    "grep -c command so the exit code is always 0. The validation engine checks the "
-                    "OUTPUT value (expecting '0'), not the exit code. "
-                    "Correct:  trivy image ... --format json 2>&1 | grep -c 'CVE-xxx' || true "
-                    "Wrong:    trivy image ... --format json | grep -c 'CVE-xxx'"
-                ),
-                "remediation_steps_rules": (
-                    "Do NOT put the re-scan/validation command in remediation_steps. "
-                    "remediation_steps should contain ONLY actionable fix commands: "
-                    "backup, sed edit, docker build, verify edit (grep Dockerfile). "
-                    "The re-scan belongs EXCLUSIVELY in validation_tests with is_rescan=true."
-                ),
-                "prohibited_commands": [
-                    "sudo reboot",
-                    "apt-get install on host",
-                    "edits to /etc/ or /usr/ on host",
-                    "specifying a fixed version number in sed (just remove the pin)",
-                    "expecting zero total vulnerabilities in validation (check only the specific CVE)",
-                    "grep -c without || true (grep returns exit 1 on zero matches, which breaks execution)",
-                ],
-            }
+            from .agent_v2 import container_image_execution_context  # noqa: PLC0415
+
+            payload["execution_context"] = container_image_execution_context(issue)
         elif "trivy-os" in source or "tenable" in source or "qualys" in source:
             # Detect OS family: AL2/RHEL use yum, Ubuntu/Debian use apt.
             # Signal comes from the source name (trivy-os-al2 → yum) or

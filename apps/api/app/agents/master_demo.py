@@ -30,6 +30,7 @@ from langgraph.graph import END, START, StateGraph
 
 from ..config import settings
 from ..db import supabase_admin, supabase_admin_demo
+from .fixer.strategies.rescan_builder import rule_ids_match
 from .remediation import planner_demo
 from .sample_from_real import sample_and_copy_ec2_issues
 from .sub_agent_2_demo import run_demo_enrich
@@ -132,6 +133,69 @@ def _rescan_covers_check_ids(cmd: str, expected: str = "") -> tuple[set[str], bo
     narrow.update(_NARROW_GREP.findall(text))
     is_broad = bool(_BROAD_ASSERT.search(text)) and not narrow
     return narrow, is_broad
+
+
+def _credit_findings(
+    passed_rescans: list[dict],
+    covered_ids: list[int],
+    check_id_by_issue: dict[int, str],
+    *,
+    primary_issue_id: int | None = None,
+) -> tuple[list[int], list[int]]:
+    """Split a package's findings into (fixed, unaddressed) by re-scan coverage.
+
+    A finding is credited only when a PASSING post-fix re-scan judged its own
+    rule / CVE, or asserted the whole target clean. Re-scans built by SA-4
+    carry the judged id as structured data (`judged_id`, `phase`); older
+    results are read from the command text. A baseline result never credits
+    a fix: it ran before any edit. A per-finding (instance-scoped) pass is
+    about the package's own finding only: other matches of the same rule are
+    still open, so they are not credited.
+    """
+    narrow_ids: set[str] = set()
+    judged_ids: set[str] = set()
+    instance_credited: set[int] = set()
+    broad = False
+    for rs in passed_rescans:
+        if rs.get("phase") == "baseline":
+            continue
+        if rs.get("instance_scoped"):
+            if primary_issue_id is not None:
+                instance_credited.add(int(primary_issue_id))
+            continue
+        if rs.get("judged_id"):
+            judged_ids.add(rs["judged_id"])
+            continue
+        ids, is_broad = _rescan_covers_check_ids(
+            rs.get("command", "") or "", rs.get("expected", "") or ""
+        )
+        narrow_ids |= ids
+        broad = broad or is_broad
+    fixed: list[int] = []
+    unaddressed: list[int] = []
+    for cid in covered_ids:
+        check = check_id_by_issue.get(cid)
+        credited = (
+            broad
+            or cid in instance_credited
+            or (
+                check is not None
+                and (check in narrow_ids or any(rule_ids_match(check, j) for j in judged_ids))
+            )
+        )
+        (fixed if credited else unaddressed).append(cid)
+    return fixed, unaddressed
+
+
+def _is_no_change_run(
+    status: str, step_results: list[dict], validation_results: list[dict]
+) -> bool:
+    """True when SA-4 found the finding already gone before editing and changed nothing."""
+    return (
+        status == "success"
+        and not step_results
+        and any(v.get("phase") == "baseline" and v.get("passed") for v in validation_results)
+    )
 
 
 class DemoMasterState(TypedDict, total=False):
@@ -549,7 +613,13 @@ def _fix_node(state: DemoMasterState) -> dict:
         #   2) no_fix_needed — 0 edits actually applied AND validation passes
         #      (KB adapter picked wrong literals OR file was already clean)
         #   3) success / rolled_back / failed — unchanged
-        if status_raw == "success" and len(rescans) > 1 and 0 < len(passed_rescans) < len(rescans):
+        if _is_no_change_run(status_raw, sresults, vresults):
+            # SA-4's baseline re-scan showed the finding already gone, so it
+            # made no change (e.g. a sibling package fixed the same rule).
+            status = "no_fix_needed"
+        elif (
+            status_raw == "success" and len(rescans) > 1 and 0 < len(passed_rescans) < len(rescans)
+        ):
             status = "partial_success"
         elif status_raw == "success" and attempted_edits > 0 and successful_edits == 0:
             status = "no_fix_needed"
@@ -602,29 +672,12 @@ def _fix_node(state: DemoMasterState) -> dict:
         # rule). A rescan for CKV_AWS_21 credits ONLY the findings with that
         # exact check_id. A broad rescan (whole-file, asserting zero total
         # failures) credits every covered_id in the batch.
-        distinct_passing_check_ids: set[str] = set()
-        any_broad_passing_rescan = False
-        for _rs in passed_rescans:
-            _ids, _broad = _rescan_covers_check_ids(
-                _rs.get("command", "") or "",
-                _rs.get("expected", "") or "",
-            )
-            distinct_passing_check_ids |= _ids
-            if _broad:
-                any_broad_passing_rescan = True
-
-        # Bucket each covered_id: fixed or unaddressed by rescan coverage.
-        fixed_ids_here: list[int] = []
-        unaddressed_ids_here: list[int] = []
-        for _cid in covered_ids_list:
-            _cid_check = check_id_by_issue.get(_cid)
-            _is_covered_by_rescan = any_broad_passing_rescan or (
-                _cid_check is not None and _cid_check in distinct_passing_check_ids
-            )
-            if _is_covered_by_rescan:
-                fixed_ids_here.append(_cid)
-            else:
-                unaddressed_ids_here.append(_cid)
+        fixed_ids_here, unaddressed_ids_here = _credit_findings(
+            passed_rescans,
+            covered_ids_list,
+            check_id_by_issue,
+            primary_issue_id=pkg.get("issue_id"),
+        )
 
         if status == "success":
             succeeded += 1

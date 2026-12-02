@@ -26,6 +26,7 @@ import traceback
 from typing import Any
 
 from ..fixer.models import FixContext, StrategyOutcome
+from ..fixer.strategies import rescan_builder
 
 
 # =============================================================================
@@ -224,17 +225,38 @@ def capture_successful_fix(
             if not all_passed:
                 return None
 
+    # Guard: a no-change outcome edited nothing, so it proves no recipe.
+    if outcome.no_change_required:
+        return None
+
+    # Guard: for scanners SA-4 judges itself, a recipe is proven only if the
+    # authoritative fail-closed re-scan of the current judge version passed.
+    # A pass from SA-3's own command or an older judge proves nothing.
+    required_judge = rescan_builder.kb_judge_requirement((ctx.issue or {}).get("source") or "")
+    if required_judge is not None:
+        judged = [
+            v
+            for v in outcome.validation_results
+            if v.is_rescan and v.judge == rescan_builder.JUDGE_TAG
+        ]
+        if not judged or not all(v.passed for v in judged):
+            return None
+
     try:
         row = _build_kb_row(ctx, outcome, confidence_score)
         if row is None:
             return None
+        # Only set for judged scanners, so capture for other scanners keeps
+        # working on a database where migration 0048 is not applied yet.
+        if required_judge is not None:
+            row["judge_version"] = required_judge
 
         fingerprint = row["finding_fingerprint"]
 
         # Check for existing entry with same fingerprint
         existing = (
             sb.table("remediation_kb")
-            .select("id, confidence_score")
+            .select("id, confidence_score" + (", judge_version" if required_judge else ""))
             .eq("finding_fingerprint", fingerprint)
             .eq("is_active", True)
             .limit(1)
@@ -243,11 +265,28 @@ def capture_successful_fix(
         existing_rows = existing.data or []
 
         if existing_rows:
-            # Duplicate — update confidence if new score is higher
             existing_row = existing_rows[0]
             existing_id = existing_row["id"]
             existing_confidence = existing_row.get("confidence_score") or 0
 
+            # A recipe proven only by an older judge is replaced outright by
+            # one the current judge proved, whatever the confidence scores.
+            if (
+                required_judge is not None
+                and (existing_row.get("judge_version") or 0) < required_judge
+            ):
+                sb.table("remediation_kb").update(
+                    {
+                        "confidence_score": confidence_score or existing_confidence,
+                        "remediation_steps": row["remediation_steps"],
+                        "validation_results": row["validation_results"],
+                        "source_fix_run_id": row["source_fix_run_id"],
+                        "judge_version": required_judge,
+                    }
+                ).eq("id", existing_id).execute()
+                return existing_id
+
+            # Duplicate — update confidence if new score is higher
             if confidence_score and confidence_score > existing_confidence:
                 sb.table("remediation_kb").update(
                     {

@@ -25,7 +25,8 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from ..models import (
     BackupResult,
@@ -35,6 +36,45 @@ from ..models import (
     StepResult,
     ValidationResult,
 )
+from ..safety import validate_command
+from ..tools.remote_exec import CommandTimeoutError, RemoteExecError
+from . import rescan_builder
+
+
+# A text-search assertion: a single grep-family command (optionally negated),
+# with no pipes, chaining, redirection into files, or command substitution.
+# Anything else — compilers, validators, tests, writes — is not one.
+_TEXT_SEARCH_RE = re.compile(r"^\s*(?:!\s*)?(?:grep|egrep|fgrep|rg)\s")
+_SHELL_COMPOSITION_RE = re.compile(r"[|;&`]|\$\(|>")
+
+
+def is_text_assertion(command: str) -> bool:
+    """True for a lone grep-family check (e.g. `grep -q 'x' file`), nothing else."""
+    cmd = (command or "").strip()
+    return bool(_TEXT_SEARCH_RE.match(cmd)) and not _SHELL_COMPOSITION_RE.search(cmd)
+
+
+@dataclass(frozen=True)
+class BaselineVerdict:
+    """What the pre-edit re-scan says about the finding.
+
+    present — the scanner sees the finding; editing is warranted, and the
+              post-edit re-scan must show it gone.
+    absent  — the scanner is looking for it and does not see it; nothing
+              to fix (e.g. a sibling package already fixed the same rule).
+    error   — the scanner could not give a verdict; no fix can be verified,
+              so none is attempted.
+    """
+
+    state: Literal["present", "absent", "error"]
+    note: str
+    result: ValidationResult
+    # Code fingerprint of this finding, when it could be pinned. The post-edit
+    # re-scan then judges this finding alone; None means judge the whole rule.
+    instance: str | None = None
+    # {start_line: fingerprint} for every finding of the rule in the file,
+    # recorded when the target was proven to be in the scanned state.
+    snapshot: dict[int, str] | None = None
 
 
 # =============================================================================
@@ -325,6 +365,353 @@ class BaseFixStrategy(ABC):
         successfully. In that case return an empty list.
         """
         ...
+
+    # ============================================================================
+    # Authoritative re-scan (fail-closed) — shared by strategies that opt in
+    # ============================================================================
+    # Strategies that set this get a pre-edit baseline re-scan from the
+    # orchestrator, and must have `_executor_for(ctx)`, `_emit` and `config`.
+    authoritative_baseline: bool = False
+
+    def _rescan_timeout_s(self, ctx: FixContext) -> int:
+        """Timeout for the authoritative re-scan. Strategies with slower scanners override."""
+        return self.config.rescan_timeout_s  # type: ignore[attr-defined]
+
+    def uses_authoritative_rescan(self, ctx: FixContext) -> bool:
+        """Whether SA-4 judges this finding with rescan_builder instead of SA-3's command."""
+        return rescan_builder.is_supported((ctx.issue or {}).get("source") or "")
+
+    def baseline_rescan(self, ctx: FixContext) -> BaselineVerdict | None:
+        """Re-scan the finding BEFORE any edit. None when not applicable.
+
+        Turns "re-scan passed" from a one-sided reading into a before/after
+        comparison: a fix is credited only if the finding was present before
+        and absent after. A finding that is already absent is reported as
+        such instead of being edited, judged, and rolled back.
+        """
+        if not self.authoritative_baseline or not self.uses_authoritative_rescan(ctx):
+            return None
+        executor = self._executor_for(ctx)  # type: ignore[attr-defined]
+        result, verdict, stdout = self._execute_authoritative_rescan(
+            ctx=ctx,
+            executor=executor,
+            test_name="Baseline re-scan (before edit)",
+            emitted_command="",
+            emitted_expected="",
+            label="Baseline re-scan",
+            phase="baseline",
+        )
+        if verdict is None or verdict.scanner_error:
+            return BaselineVerdict("error", result.comparison_note or "scanner error", result)
+        if not verdict.passed:
+            return self._pin_baseline_instance(ctx, executor, result, verdict, stdout)
+
+        # Absent. Only meaningful if the scanner is looking for this rule.
+        issue = ctx.issue or {}
+        try:
+            presence = rescan_builder.build_rule_presence_check(
+                source=issue.get("source") or "",
+                source_vuln_id=issue.get("source_vuln_id") or "",
+            )
+        except rescan_builder.BuilderError as e:
+            return BaselineVerdict("error", f"rule check refused: {e}", result)
+        if presence is not None:
+            _cmd, p_verdict = self._run_plan(ctx, executor, presence, timeout_s=60)
+            if p_verdict is None or not p_verdict.passed:
+                why = (p_verdict.scanner_error if p_verdict else None) or "rule check failed"
+                return BaselineVerdict("error", why, result)
+        return BaselineVerdict("absent", verdict.note, result)
+
+    def _run_authoritative_rescan(
+        self,
+        *,
+        ctx: FixContext,
+        executor: Any,
+        test_name: str,
+        emitted_command: str,
+        emitted_expected: str,
+    ) -> ValidationResult:
+        """Run the authoritative re-scan as a validation test (fail-closed)."""
+        result, _verdict, _stdout = self._execute_authoritative_rescan(
+            ctx=ctx,
+            executor=executor,
+            test_name=test_name,
+            emitted_command=emitted_command,
+            emitted_expected=emitted_expected,
+            label="Authoritative re-scan",
+            phase="post_fix",
+        )
+        return result
+
+    def _execute_authoritative_rescan(
+        self,
+        *,
+        ctx: FixContext,
+        executor: Any,
+        test_name: str,
+        emitted_command: str,
+        emitted_expected: str,
+        label: str,
+        phase: Literal["baseline", "post_fix"],
+    ) -> tuple[ValidationResult, rescan_builder.RescanVerdict | None, str]:
+        """Build, run and parse the re-scan for this finding.
+
+        The command comes from rescan_builder (real rule file, the edited
+        file, structured JSON), never from SA-3. Any builder refusal, safety
+        block, exec error, crash, unparseable output or still-firing rule is
+        a failed result. Returns the verdict too (None when no verdict could
+        be produced) so callers can tell "scanner broken" from "still there".
+        """
+        issue = ctx.issue or {}
+        source_vuln_id = issue.get("source_vuln_id") or ""
+
+        def _failed(command: str, actual: str, note: str) -> ValidationResult:
+            return ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=command,
+                expected=emitted_expected,
+                actual=actual[:500],
+                passed=False,
+                is_rescan=True,
+                comparison_note=note,
+                judge=rescan_builder.JUDGE_TAG,
+                judged_id=source_vuln_id or None,
+                phase=phase,
+            )
+
+        try:
+            plan = rescan_builder.build(
+                source=issue.get("source") or "",
+                source_vuln_id=source_vuln_id,
+                file_path=ctx.file_path,
+            )
+        except rescan_builder.BuilderError as e:
+            self._emit(ctx, "ERROR", f"   🛑 {label} refused by builder: {e}")  # type: ignore[attr-defined]
+            return _failed(emitted_command, str(e), f"rescan_builder: {e}"), None, ""
+
+        self._emit(ctx, "MESSAGE", f"   📏 {label}: {plan.notes}")  # type: ignore[attr-defined]
+        timeout = self._rescan_timeout_s(ctx)
+        cmd_result, verdict = self._run_plan(ctx, executor, plan, timeout_s=timeout)
+        if verdict is None:
+            reason = cmd_result if isinstance(cmd_result, str) else "no verdict"
+            return _failed(plan.command, reason, f"{label}: {reason}"), None, ""
+
+        stdout = cmd_result.stdout or ""
+        passed = verdict.passed
+        instance_scoped = False
+        note = verdict.note
+        if verdict.scanner_error:
+            note = f"scanner_error: {verdict.scanner_error} | {verdict.note}"
+        elif phase == "post_fix" and ctx.rescan_instance and not passed:
+            # The rule still fires somewhere in the file. Decide for THIS
+            # finding: is its code (fingerprint) still among the matches?
+            fps = self._match_fingerprints(ctx, executor, stdout, source_vuln_id)
+            if fps is None:
+                note = (
+                    f"{note} | could not fingerprint the remaining matches — judged the whole rule"
+                )
+            elif ctx.rescan_instance in fps:
+                note = f"{note} | this finding's code still matches"
+            else:
+                passed = True
+                instance_scoped = True
+                note = (
+                    f"this finding's code no longer matches rule {source_vuln_id!r}; "
+                    f"{len(fps)} other match(es) of the rule remain (separate findings)"
+                )
+        self._emit(  # type: ignore[attr-defined]
+            ctx,
+            "MESSAGE" if passed else "ERROR",
+            f"   {'✓' if passed else '✗'} {label} {'PASSED' if passed else 'FAILED'}: {note[:300]}",
+        )
+        return (
+            ValidationResult(
+                test_name=test_name,
+                method="cli",
+                command=plan.command,
+                expected=f"0 matches of {source_vuln_id!r} on target",
+                actual=(cmd_result.stdout or cmd_result.stderr or "")[:10000],
+                passed=passed,
+                duration_ms=cmd_result.duration_ms,
+                is_rescan=True,
+                comparison_note=note,
+                judge=rescan_builder.JUDGE_TAG,
+                judged_id=source_vuln_id or None,
+                phase=phase,
+                instance_scoped=instance_scoped,
+            ),
+            verdict,
+            stdout,
+        )
+
+    def _pin_baseline_instance(
+        self,
+        ctx: FixContext,
+        executor: Any,
+        result: ValidationResult,
+        verdict: rescan_builder.RescanVerdict,
+        stdout: str,
+    ) -> BaselineVerdict:
+        """The rule fires before the edit. Is THIS finding one of the matches?
+
+        A finding is identified by its code fingerprint: stamped by the scan
+        source, or recorded by an earlier run that proved the target was in
+        the scanned state (finding_identity). Reported line numbers are used
+        only under that proof: the scan source (env1) keeps the original file
+        while the fix target (env2/env3) may already have changed, so a
+        reported line can hold a different match there.
+
+        If the rule still fires but not on this finding's code, the code was
+        already changed — by a sibling package, an earlier run, or anyone
+        else. The finding is then already remediated, whatever the cause.
+        """
+        issue = ctx.issue or {}
+        rule = issue.get("source_vuln_id") or ""
+        if not rescan_builder.supports_fingerprints(issue.get("source") or ""):
+            return BaselineVerdict("present", verdict.note, result)
+        key = ctx.finding_fingerprint
+        if not key:
+            return self._observe_scanned_state(ctx, executor, result, verdict, stdout, rule)
+
+        ranges = rescan_builder.semgrep_rule_ranges(stdout, rule)
+        fps = self._fingerprint_ranges(ctx, executor, ranges) if ranges else None
+        if fps is None:
+            return BaselineVerdict(
+                "present",
+                f"{verdict.note} (could not fingerprint the current matches — judging the whole rule)",
+                result,
+            )
+        if key in fps.values():
+            return BaselineVerdict(
+                "present", f"{verdict.note}; this finding is one of them", result, instance=key
+            )
+        # The rule fires (so the scanner is looking for it), but not on this
+        # finding's code: the code was already changed.
+        gone = result.model_copy(
+            update={
+                "passed": True,
+                "instance_scoped": True,
+                "comparison_note": (
+                    f"this finding's code no longer matches rule {rule!r} (already changed); "
+                    f"{len(fps)} other match(es) of the rule remain (separate findings)"
+                ),
+            }
+        )
+        return BaselineVerdict("absent", gone.comparison_note or "", gone)
+
+    def _observe_scanned_state(
+        self,
+        ctx: FixContext,
+        executor: Any,
+        result: ValidationResult,
+        verdict: rescan_builder.RescanVerdict,
+        stdout: str,
+        rule: str,
+    ) -> BaselineVerdict:
+        """No fingerprint yet: establish one if the target is provably in the scanned state.
+
+        Proof: the rule's current matches start on exactly the lines the scan
+        reported for this rule and file. Then the reported lines are valid on
+        the target, so every finding of the rule is fingerprinted at once and
+        returned as a snapshot for later sibling runs. Otherwise the target
+        was edited since the scan, nothing is recorded, and the whole rule is
+        judged (never laxer).
+        """
+        whole_rule = BaselineVerdict(
+            "present",
+            f"{verdict.note} (finding not identifiable — judging the whole rule)",
+            result,
+        )
+        scan_lines = sorted(set(ctx.scan_match_lines or []))
+        if not scan_lines or ctx.scan_finding_line not in scan_lines:
+            return whole_rule
+        ranges = rescan_builder.semgrep_rule_ranges(stdout, rule)
+        if not ranges:
+            return whole_rule
+        starts = [a for a, _b in ranges]
+        if len(starts) != len(set(starts)) or sorted(starts) != scan_lines:
+            return BaselineVerdict(
+                "present",
+                f"{verdict.note} (file differs from the scanned state: scan reported this rule "
+                f"on line(s) {scan_lines}, target has it on {sorted(starts)} — judging the whole rule)",
+                result,
+            )
+        fps = self._fingerprint_ranges(ctx, executor, ranges)
+        if fps is None:
+            return whole_rule
+        snapshot = {a: fp for (a, _b), fp in fps.items()}
+        key = snapshot.get(ctx.scan_finding_line)
+        if not key:
+            return whole_rule
+        return BaselineVerdict(
+            "present",
+            f"{verdict.note}; file matches the scanned state, {len(snapshot)} finding(s) "
+            f"fingerprinted — this finding is the one at line {ctx.scan_finding_line}",
+            result,
+            instance=key,
+            snapshot=snapshot,
+        )
+
+    def _match_fingerprints(
+        self, ctx: FixContext, executor: Any, stdout: str, rule: str
+    ) -> list[str] | None:
+        """Fingerprints of every current match of `rule`. None if any cannot be read."""
+        ranges = rescan_builder.semgrep_rule_ranges(stdout, rule)
+        if ranges is None:
+            return None
+        if not ranges:
+            return []
+        fps = self._fingerprint_ranges(ctx, executor, ranges)
+        return None if fps is None else list(fps.values())
+
+    def _fingerprint_ranges(
+        self, ctx: FixContext, executor: Any, ranges: list[tuple[int, int]]
+    ) -> dict[tuple[int, int], str] | None:
+        """Fingerprint line ranges of the target file on the box (hashes only)."""
+        if not ctx.file_path:
+            return None
+        cmd, parser = rescan_builder.build_fingerprint_read(ctx.file_path, ranges)
+        if not validate_command(cmd, ctx.working_directory).allowed:
+            return None
+        try:
+            r = executor.run_command(cmd, working_directory=ctx.working_directory, timeout_s=60)
+        except (RemoteExecError, CommandTimeoutError):
+            return None
+        return parser(r.stdout or "", r.stderr or "", r.exit_code)
+
+    def _run_plan(
+        self,
+        ctx: FixContext,
+        executor: Any,
+        plan: rescan_builder.RescanPlan,
+        *,
+        timeout_s: int,
+    ) -> tuple[Any, rescan_builder.RescanVerdict | None]:
+        """Safety-check and run a builder plan. Returns (result, verdict).
+
+        On a safety block or exec error returns (reason_str, None): there is
+        no verdict, and callers must treat that as a failure.
+        """
+        safety = validate_command(plan.command, ctx.working_directory)
+        if not safety.allowed:
+            reason = f"safety blocked: {safety.reason}"
+            self._emit(ctx, "ERROR", f"   🛑 {reason}")  # type: ignore[attr-defined]
+            return reason, None
+        try:
+            cmd_result = executor.run_command(
+                plan.command,
+                working_directory=ctx.working_directory,
+                timeout_s=timeout_s,
+            )
+        except (RemoteExecError, CommandTimeoutError) as e:
+            reason = f"exec error: {type(e).__name__}: {str(e)[:200]}"
+            self._emit(ctx, "ERROR", f"   ✗ {reason}")  # type: ignore[attr-defined]
+            return reason, None
+        verdict = plan.parser(
+            cmd_result.stdout or "", cmd_result.stderr or "", cmd_result.exit_code
+        )
+        return cmd_result, verdict
 
     # ============================================================================
     # Convenience — subclasses generally shouldn't override
