@@ -93,8 +93,17 @@ _TRIVY_IMAGES: dict[str, str] = {
 # result it produces and on every KB recipe captured from such a run, so a
 # recipe "proven" by an older, weaker judge is never replayed as proven.
 # Bump this whenever a change could flip a past verdict.
-JUDGE_VERSION: int = 2
+JUDGE_VERSION: int = 3
 JUDGE_TAG: str = f"rescan_builder/v{JUDGE_VERSION}"
+
+# The target must not be able to hide a finding from its own judge. Scanners
+# honour in-repo suppressions by default: a `# nosemgrep` comment on the line,
+# or a `.trivyignore` / `trivy.yaml` (ignore list, severity filter) in the
+# scanned directory. Any of these, written by a plan, would make the re-scan
+# report the finding gone without the code changing. The judge ignores them
+# all; the edit itself is still what has to remove the finding.
+_SEMGREP_NO_SUPPRESSION = "--disable-nosem"
+_TRIVY_NO_SUPPRESSION = "--ignorefile '' --config /dev/null"
 
 # Semgrep rule slugs are plain identifiers. Anything else is refused rather
 # than interpolated into a shell command.
@@ -427,7 +436,7 @@ def _build_semgrep(*, rule_id: str, file_path: str | None, rules: str) -> Rescan
 
     cmd = (
         f"semgrep scan --config {shlex.quote(rules)} --json --quiet "
-        f"--timeout 60 --max-memory 256 --no-git-ignore "
+        f"--timeout 60 --max-memory 256 --no-git-ignore {_SEMGREP_NO_SUPPRESSION} "
         f"{shlex.quote(file_path)}"
     )
 
@@ -568,7 +577,7 @@ def _build_trivy_fs(*, cve: str, file_path: str | None) -> RescanPlan:
     scan_dir = _os.path.dirname(file_path) if file_path else _TRIVY_FS_DEFAULT_DIR
     scan_dir = scan_dir or _TRIVY_FS_DEFAULT_DIR
     cmd = (
-        f"trivy fs --quiet --scanners vuln --format template "
+        f"trivy fs --quiet --scanners vuln {_TRIVY_NO_SUPPRESSION} --format template "
         f"--template {shlex.quote(_TRIVY_FS_TEMPLATE)} {shlex.quote(scan_dir)}"
     )
 
@@ -616,6 +625,63 @@ def _build_trivy_fs(*, cve: str, file_path: str | None) -> RescanPlan:
     )
 
 
+@dataclass(frozen=True)
+class PackageVuln:
+    """One open vulnerability of a package, as trivy reports it now."""
+
+    vuln_id: str
+    installed_version: str
+    fixed_version: str
+    target: str
+
+
+_PKG_NAME_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+_PKG_BEGIN = "VOP_PKG_VULNS_BEGIN"
+_PKG_END = "VOP_PKG_VULNS_END"
+
+
+def build_package_vulns_read(
+    *, file_path: str | None, package: str
+) -> tuple[str, Callable[[str, str, int], list[PackageVuln] | None]]:
+    """Every open vulnerability of `package` in the manifest's directory (planning input).
+
+    Read-only and separate from the judge: SA-3 uses it to choose one version
+    that fixes all of a package's findings instead of racing them. Same
+    suppression-proof flags as the judge. The parser returns None on any doubt
+    (scanner error, truncated or malformed output).
+    """
+    if not _PKG_NAME_RE.match(package or ""):
+        raise BuilderError(f"package name {package!r} is not a plain identifier; refusing to build")
+    scan_dir = (_os.path.dirname(file_path) if file_path else "") or _TRIVY_FS_DEFAULT_DIR
+    template = (
+        '{{- "' + _PKG_BEGIN + '" }}'
+        "{{- range . }}{{- $t := .Target }}{{- range .Vulnerabilities }}"
+        '{{- if eq .PkgName "' + package + '" }}'
+        "\n{{ .VulnerabilityID }}\t{{ .InstalledVersion }}\t{{ .FixedVersion }}\t{{ $t }}"
+        "{{- end }}{{- end }}{{- end }}\n" + _PKG_END + "\n"
+    )
+    cmd = (
+        f"trivy fs --quiet --scanners vuln {_TRIVY_NO_SUPPRESSION} --format template "
+        f"--template {shlex.quote(template)} {shlex.quote(scan_dir)}"
+    )
+
+    def parser(stdout: str, stderr: str, exit_code: int) -> list[PackageVuln] | None:
+        if exit_code != 0:
+            return None
+        lines = [ln for ln in (stdout or "").splitlines() if ln.strip()]
+        if not lines or lines[0].strip() != _PKG_BEGIN or lines[-1].strip() != _PKG_END:
+            return None
+        out: list[PackageVuln] = []
+        for ln in lines[1:-1]:
+            parts = ln.split("\t")
+            if len(parts) != 4 or not parts[0].strip():
+                return None
+            out.append(PackageVuln(*(p.strip() for p in parts)))
+        return out
+
+    return cmd, parser
+
+
 # =============================================================================
 # Trivy-image (container image × 4 variants)
 # =============================================================================
@@ -631,6 +697,48 @@ _TRIVY_IMAGE_END = "VOP_TRIVY_IMAGE_END"
 # Vulnerability ids trivy reports (CVE-…, GHSA-…, DLA-…, TEMP-…, GO-…). Anything
 # else is refused rather than interpolated into a template and a shell command.
 _VULN_ID_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{1,127}$")
+
+
+def build_image_package_vulns_read(
+    *, image: str, package: str
+) -> tuple[str, Callable[[str, str, int], list[PackageVuln] | None]]:
+    """Every open vulnerability of `package` in a local image (read-only, not the judge).
+
+    Same flags as the image judge. Used to tell "this id is gone" from "the
+    scanner names it differently" and to list a package's open findings for
+    planning. The parser returns None on any doubt.
+    """
+    if not _PKG_NAME_RE.match(package or ""):
+        raise BuilderError(f"package name {package!r} is not a plain identifier; refusing to build")
+    if not _IMAGE_REF_RE.match(image or ""):
+        raise BuilderError(f"image ref {image!r} is not a plain image reference; refusing to build")
+    template = (
+        '{{- "' + _PKG_BEGIN + '" }}'
+        "{{- range . }}{{- $t := .Target }}{{- range .Vulnerabilities }}"
+        '{{- if eq .PkgName "' + package + '" }}'
+        "\n{{ .VulnerabilityID }}\t{{ .InstalledVersion }}\t{{ .FixedVersion }}\t{{ $t }}"
+        "{{- end }}{{- end }}{{- end }}\n" + _PKG_END + "\n"
+    )
+    cmd = (
+        f"trivy image --quiet --scanners vuln --image-src docker {_TRIVY_NO_SUPPRESSION} "
+        f"--format template --template {shlex.quote(template)} {shlex.quote(image)}"
+    )
+
+    def parser(stdout: str, stderr: str, exit_code: int) -> list[PackageVuln] | None:
+        if exit_code != 0:
+            return None
+        lines = [ln for ln in (stdout or "").splitlines() if ln.strip()]
+        if not lines or lines[0].strip() != _PKG_BEGIN or lines[-1].strip() != _PKG_END:
+            return None
+        out: list[PackageVuln] = []
+        for ln in lines[1:-1]:
+            parts = ln.split("\t")
+            if len(parts) != 4 or not parts[0].strip():
+                return None
+            out.append(PackageVuln(*(p.strip() for p in parts)))
+        return out
+
+    return cmd, parser
 
 
 def _trivy_image_template(cve: str) -> str:
@@ -700,7 +808,8 @@ def _build_trivy_image(*, cve: str, image: str) -> RescanPlan:
     if not _VULN_ID_RE.match(cve):
         raise BuilderError(f"vulnerability id {cve!r} is not a plain trivy id; refusing to build")
     cmd = (
-        f"trivy image --quiet --scanners vuln --image-src docker --format template "
+        f"trivy image --quiet --scanners vuln --image-src docker {_TRIVY_NO_SUPPRESSION} "
+        f"--format template "
         f"--template {shlex.quote(_trivy_image_template(cve))} {shlex.quote(image)}"
     )
 

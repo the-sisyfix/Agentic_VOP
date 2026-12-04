@@ -160,8 +160,11 @@ def _credit_findings(
         if rs.get("phase") == "baseline":
             continue
         if rs.get("instance_scoped"):
-            if primary_issue_id is not None:
-                instance_credited.add(int(primary_issue_id))
+            # A verdict about one finding credits that finding only: the one
+            # it names (a package covering several), else the primary.
+            target = rs.get("judged_issue_id") or primary_issue_id
+            if target is not None:
+                instance_credited.add(int(target))
             continue
         if rs.get("judged_id"):
             judged_ids.add(rs["judged_id"])
@@ -185,6 +188,79 @@ def _credit_findings(
         )
         (fixed if credited else unaddressed).append(cid)
     return fixed, unaddressed
+
+
+_EDIT_PATH_RE = re.compile(r"EDIT_PATH='([^']+)'")
+# The image a `docker build -t <ref>` produced: an image fix changes the image
+# even when its Dockerfile edit was a shell command rather than #EDIT_FILE.
+_DOCKER_BUILD_TAG_RE = re.compile(r"\bdocker\s+build\b[^\n&;|]*?\s(?:-t|--tag)[\s=]+([^\s'\"]+)")
+
+
+def _changed_keys(command: str) -> list[str]:
+    """What a successful step changed: edited file paths and rebuilt image tags."""
+    return _EDIT_PATH_RE.findall(command or "") + [
+        f"image:{t}" for t in _DOCKER_BUILD_TAG_RE.findall(command or "")
+    ]
+
+
+def _set_package_status(sb, package_id, status: str | None) -> None:
+    """Best-effort sync of remediation_packages.status (constraint-safe, never raises)."""
+    if not status or not package_id:
+        return
+    try:
+        sb.table("remediation_packages").update({"status": status}).eq("id", package_id).execute()
+    except Exception:  # noqa: BLE001, S110 — UI sync only; the fix_run row is the record
+        pass
+
+
+# fix_runs.status -> remediation_packages.status for a finished fix run.
+_FIX_RUN_TO_PACKAGE_STATUS = {
+    "success": "fixed",
+    "rolled_back": "rolled_back",
+    "failed": "fix_failed",
+}
+
+
+def _plan_went_stale(step_results: list[dict]) -> bool:
+    """True when an edit was skipped because its text was no longer in the file."""
+    return any(
+        (
+            s.get("status") in ("skipped", "failed")
+            and "EDIT_PATH=" in (s.get("command") or "")
+            and "old_text no longer present" in (s.get("stderr") or "") + (s.get("stdout") or "")
+        )
+        or (
+            # ImageStrategy: an in-place shell edit of the Dockerfile that
+            # matched nothing (it hashes the file around the command).
+            s.get("status") == "skipped"
+            and "edit changed nothing: the text it replaces is not in" in (s.get("stdout") or "")
+        )
+        for s in step_results
+    )
+
+
+def _resolved_by_earlier_package(pkg: dict, changed_by_pkg: dict[str, list[int]]) -> list[int]:
+    """Earlier packages of this run that changed a file this package targets, in run order.
+
+    All of them are named: which one removed this finding's code is not
+    recorded, only that the file changed and the finding is gone.
+    """
+    from .remediation.plan_validators import edit_target_paths  # noqa: PLC0415
+
+    try:
+        paths = set(edit_target_paths(pkg))
+    except Exception:  # noqa: BLE001 — unreadable plan: cannot attribute
+        return []
+    for pw in pkg.get("pathways") or []:
+        for st in (pw or {}).get("remediation_steps") or []:
+            text = st.get("step", "") if isinstance(st, dict) else str(st)
+            paths.update(f"image:{t}" for t in _DOCKER_BUILD_TAG_RE.findall(text or ""))
+    out: list[int] = []
+    for p in sorted(paths):
+        for pid in changed_by_pkg.get(p, []):
+            if pid not in out:
+                out.append(pid)
+    return out
 
 
 def _is_no_change_run(
@@ -455,6 +531,15 @@ def _fix_node(state: DemoMasterState) -> dict:
     # didn't match this file. Not counted as fixed (we did nothing) and not
     # as remaining (validation passed) — third bucket for honest reporting.
     findings_no_fix_needed = 0
+    # Findings whose package changed nothing because an earlier package in
+    # this run had already changed their file and SA-4's re-scan before
+    # editing shows them gone. Verified by the scanner, fixed in this run.
+    findings_resolved_by_other = 0
+    # Findings a package covering several judged one by one and found still
+    # matching, while its other fixes were verified and kept.
+    findings_still_open = 0
+    all_still_open_ids: list[int] = []
+    changed_by_pkg: dict[str, list[int]] = {}  # file path -> packages that changed it
     # findings_unaddressed: package ran successfully AND validation passed,
     # BUT the passing re-scans don't cover THIS specific finding's check_id.
     # Retry phase (below) will resubmit each as a singleton to give it its
@@ -629,6 +714,37 @@ def _fix_node(state: DemoMasterState) -> dict:
         findings_covered += pkg_findings
         fix_runs.append({"package_id": pkg["id"], "fix_run_id": fix_run_id, "status": status})
 
+        # Files this run actually changed, and by which package: a later
+        # package whose finding is then already gone was resolved by that
+        # change, not "already clean" before the run.
+        resolved_by: list[int] = []
+        if status in ("success", "partial_success"):
+            for s in sresults:
+                if s.get("status") == "success":
+                    for path in _changed_keys(s.get("command") or ""):
+                        ids = changed_by_pkg.setdefault(path, [])
+                        if int(pkg["id"]) not in ids:
+                            ids.append(int(pkg["id"]))
+        elif status == "no_fix_needed":
+            resolved_by = _resolved_by_earlier_package(pkg, changed_by_pkg)
+            if resolved_by:
+                who = (
+                    f"package #{resolved_by[0]}'s fix"
+                    if len(resolved_by) == 1
+                    else "changes from packages " + ", ".join(f"#{i}" for i in resolved_by)
+                )
+                how = (
+                    "SA-4's re-scan before editing shows the finding gone"
+                    if _is_no_change_run(status_raw, sresults, vresults)
+                    else "none of its own edits applied, and SA-4's re-scan shows the finding gone"
+                )
+                emit_trace_demo(
+                    run_id,
+                    "master",
+                    "MESSAGE",
+                    f"✅ Package #{pkg['id']}: resolved by {who} in this run — {how}",
+                )
+
         # Sync package.status → fix outcome so the Remediation page reflects
         # per-package progress as SA-4 churns through the queue. Without this
         # the UI shows all N packages stuck at `awaiting_approval` until the
@@ -692,15 +808,29 @@ def _fix_node(state: DemoMasterState) -> dict:
         elif status == "partial_success":
             partial += 1
             findings_fixed += _dup_sum(fixed_ids_here)
-            findings_unaddressed += _dup_sum(unaddressed_ids_here)
+            # A finding with its own failed verdict is checked and still open;
+            # any other uncredited finding was not verified either way.
+            judged_open = {
+                int(v["judged_issue_id"])
+                for v in rescans
+                if not v.get("passed") and v.get("instance_scoped") and v.get("judged_issue_id")
+            }
+            open_here = [i for i in unaddressed_ids_here if i in judged_open]
+            unverified_here = [i for i in unaddressed_ids_here if i not in judged_open]
+            findings_still_open += _dup_sum(open_here)
+            findings_unaddressed += _dup_sum(unverified_here)
             if len(covered_ids_list) > 1:
-                all_unaddressed_ids.extend(unaddressed_ids_here)
+                all_still_open_ids.extend(open_here)
+                all_unaddressed_ids.extend(unverified_here)
         elif status == "no_fix_needed":
-            # Nothing was actually edited but the file is clean. Report
-            # honestly as its own bucket — NOT fixed (we did nothing),
-            # NOT rolled back (nothing broke).
+            # Nothing was edited by this package and the scanner no longer
+            # reports the finding. Resolved by an earlier package's change
+            # in this run, or already clean before the run.
             no_fix_needed_count += 1
-            findings_no_fix_needed += pkg_findings
+            if resolved_by:
+                findings_resolved_by_other += pkg_findings
+            else:
+                findings_no_fix_needed += pkg_findings
         elif status == "rolled_back":
             rolled_back += 1
             findings_remain += pkg_findings
@@ -716,6 +846,20 @@ def _fix_node(state: DemoMasterState) -> dict:
             # (If per-file batching is ever re-enabled with per-finding
             # verify, this guard automatically re-engages the retry loop.)
             if len(covered_ids_list) > 1:
+                all_rolled_back_ids.extend(covered_ids_list)
+            elif _plan_went_stale(sresults) and _resolved_by_earlier_package(pkg, changed_by_pkg):
+                # Not luck: the plan was made against the file before an
+                # earlier package of this run changed it, so its edit no
+                # longer matched. One fresh plan against the current file,
+                # judged as usual.
+                emit_trace_demo(
+                    run_id,
+                    "master",
+                    "MESSAGE",
+                    f"🔁 Package #{pkg['id']}: its edit no longer matched the file (changed by an "
+                    "earlier package in this run) — re-planning this finding once against the "
+                    "current file",
+                )
                 all_rolled_back_ids.extend(covered_ids_list)
         else:
             failed += 1
@@ -735,13 +879,36 @@ def _fix_node(state: DemoMasterState) -> dict:
     # -----------------------------------------------------------------------
     retry_attempted = 0
     retry_fixed = 0
+    retry_resolved = 0  # gone before the retry edited anything (earlier change in this run)
     retry_failed = 0
     # Cycle-prevention: never retry the same issue_id twice. Rolled_back
     # findings sometimes end up in both lists (edge cases in partial_success
     # or planner races); the set makes second-pass a no-op.
     already_retried: set[int] = set()
 
-    if all_unaddressed_ids or all_rolled_back_ids:
+    # A retry package gets the same review settings as the package it replaces,
+    # so a re-planned fix in a review run is still reviewed before it counts.
+    review_by_issue: dict[int, tuple[bool, bool]] = {}
+    for _pkg in pkg_rows:
+        if _pkg.get("issue_id") is not None:
+            review_by_issue[int(_pkg["issue_id"])] = (bool(_pkg.get("review_required")), False)
+    try:
+        _git_rows = (
+            sb.table("remediation_packages")
+            .select("issue_id, git_native_review")
+            .eq("agent_run_id", run_id)
+            .execute()
+            .data
+            or []
+        )
+        for _r in _git_rows:
+            if _r.get("issue_id") is not None and int(_r["issue_id"]) in review_by_issue:
+                _rev, _ = review_by_issue[int(_r["issue_id"])]
+                review_by_issue[int(_r["issue_id"])] = (_rev, bool(_r.get("git_native_review")))
+    except Exception:  # noqa: BLE001, S110 — column absent before migration 0042
+        pass
+
+    if all_unaddressed_ids or all_rolled_back_ids or all_still_open_ids:
         emit_trace_demo(
             run_id,
             "master",
@@ -782,7 +949,9 @@ def _fix_node(state: DemoMasterState) -> dict:
             # Bulk-load ALL retry-candidate issues (both buckets) + raw findings
             # in ONE query — cheap even at scale, ensures issue_by_id has
             # every id we might touch.
-            combined_ids = list(dict.fromkeys(all_unaddressed_ids + all_rolled_back_ids))
+            combined_ids = list(
+                dict.fromkeys(all_unaddressed_ids + all_rolled_back_ids + all_still_open_ids)
+            )
             issue_rows = sb.table("issues").select("*").in_("id", combined_ids).execute().data or []
             issue_by_id = {int(r["id"]): r for r in issue_rows}
 
@@ -802,7 +971,7 @@ def _fix_node(state: DemoMasterState) -> dict:
             # can update the right bucket counters. No side-effects on the
             # findings_* aggregates — those live in the caller for clarity.
             def _retry_one(issue_id: int, source_bucket: str, idx: int, total: int) -> str:
-                nonlocal retry_attempted, retry_fixed, retry_failed
+                nonlocal retry_attempted, retry_fixed, retry_failed, retry_resolved
                 issue = issue_by_id.get(issue_id)
                 if not issue:
                     return "skipped"
@@ -830,7 +999,14 @@ def _fix_node(state: DemoMasterState) -> dict:
                     pkg = _plan_and_enrich(
                         run_id, prompt_row, issue, pattern, asset, family, sb_pub, raw
                     )
-                    new_pkg_id = _persist_to_demo(sb, pkg, run_id)
+                    _review, _git_review = review_by_issue.get(int(issue_id), (False, False))
+                    new_pkg_id = _persist_to_demo(
+                        sb,
+                        pkg,
+                        run_id,
+                        review_required=_review or _git_review,
+                        git_native_review=_git_review,
+                    )
                 except Exception as e:  # noqa: BLE001
                     emit_trace_demo(
                         run_id,
@@ -854,6 +1030,7 @@ def _fix_node(state: DemoMasterState) -> dict:
                     retry_attempted += 1
                     return "failed"
 
+                _set_package_status(sb, new_pkg_id, "ready_for_execution")
                 try:
                     new_fix_run_id = run_fixer(
                         new_pkg_id,
@@ -870,6 +1047,7 @@ def _fix_node(state: DemoMasterState) -> dict:
                         f"Retry fixer dispatch failed for issue {issue_id}: "
                         f"{type(e).__name__}: {str(e)[:200]}",
                     )
+                    _set_package_status(sb, new_pkg_id, "fix_failed")
                     retry_failed += 1
                     retry_attempted += 1
                     return "failed"
@@ -877,7 +1055,7 @@ def _fix_node(state: DemoMasterState) -> dict:
                 # Read singleton package outcome
                 row = (
                     sb.table("fix_runs")
-                    .select("id, status, validation_results")
+                    .select("id, status, validation_results, step_results")
                     .eq("id", new_fix_run_id)
                     .limit(1)
                     .execute()
@@ -886,6 +1064,12 @@ def _fix_node(state: DemoMasterState) -> dict:
                 )
                 row_data = row[0] if row else {}
                 retry_status = row_data.get("status", "unknown")
+                # Same sync the main loop does, so the Remediation page shows
+                # the retry package's real outcome, not "awaiting approval".
+                _retry_pkg_status = _FIX_RUN_TO_PACKAGE_STATUS.get(retry_status)
+                if _retry_pkg_status == "fixed" and _review:
+                    _retry_pkg_status = "awaiting_review"  # same override as the main loop
+                _set_package_status(sb, new_pkg_id, _retry_pkg_status)
                 retry_vresults = row_data.get("validation_results") or []
                 retry_rescans = [v for v in retry_vresults if v.get("is_rescan")]
                 retry_passed = [v for v in retry_rescans if v.get("passed")]
@@ -901,7 +1085,15 @@ def _fix_node(state: DemoMasterState) -> dict:
                 )
 
                 retry_attempted += 1
-                if retry_status == "success" and retry_passed:
+                if _is_no_change_run(
+                    retry_status, row_data.get("step_results") or [], retry_vresults
+                ):
+                    # Gone before the retry edited anything: an earlier change in
+                    # this run resolved it. Not a fix by the retry.
+                    retry_resolved += 1
+                    return "resolved"
+                post_fix_passed = [v for v in retry_passed if v.get("phase") != "baseline"]
+                if retry_status == "success" and post_fix_passed:
                     retry_fixed += 1
                     return "success"
                 if retry_status in ("rolled_back", "failed"):
@@ -916,8 +1108,8 @@ def _fix_node(state: DemoMasterState) -> dict:
             # covered by a passing rescan. Retry decrements findings_unaddressed
             # and moves to findings_fixed or findings_remain based on outcome.
             unique_unaddressed = list(dict.fromkeys(all_unaddressed_ids))
-            _combined_total = len(unique_unaddressed) + len(
-                [i for i in dict.fromkeys(all_rolled_back_ids) if i not in set(unique_unaddressed)]
+            _combined_total = len(
+                set(unique_unaddressed) | set(all_rolled_back_ids) | set(all_still_open_ids)
             )
             for _retry_idx, issue_id in enumerate(unique_unaddressed, start=1):
                 if is_cancellation_requested_demo(run_id):
@@ -927,12 +1119,15 @@ def _fix_node(state: DemoMasterState) -> dict:
                 already_retried.add(issue_id)
 
                 outcome = _retry_one(issue_id, "unaddressed", _retry_idx, _combined_total)
-                if outcome == "success":
-                    findings_unaddressed -= 1
-                    findings_fixed += 1
+                if outcome == "resolved":
+                    findings_unaddressed -= _dup(issue_id)
+                    findings_resolved_by_other += _dup(issue_id)
+                elif outcome == "success":
+                    findings_unaddressed -= _dup(issue_id)
+                    findings_fixed += _dup(issue_id)
                 elif outcome == "failed":
-                    findings_unaddressed -= 1
-                    findings_remain += 1
+                    findings_unaddressed -= _dup(issue_id)
+                    findings_remain += _dup(issue_id)
                 # skipped: no counter change (finding stays as-is)
 
             # ---- Pass 2: retry rolled-back findings ----
@@ -950,17 +1145,39 @@ def _fix_node(state: DemoMasterState) -> dict:
                 _rb_idx += 1
 
                 outcome = _retry_one(issue_id, "rolled_back", _rb_idx, _combined_total)
-                if outcome == "success":
-                    findings_remain -= 1
-                    findings_fixed += 1
+                if outcome == "resolved":
+                    findings_remain -= _dup(issue_id)
+                    findings_resolved_by_other += _dup(issue_id)
+                elif outcome == "success":
+                    findings_remain -= _dup(issue_id)
+                    findings_fixed += _dup(issue_id)
                 # failed / skipped: leave counters as-is (finding stays in remain)
+
+            # ---- Pass 3: retry findings left open by a partly fixed package ----
+            # The verified fixes stay in the file; each open finding gets its
+            # own package, planned against the file as it is now.
+            for issue_id in dict.fromkeys(all_still_open_ids):
+                if is_cancellation_requested_demo(run_id):
+                    raise RunCancelledError("Demo run cancelled during retry stage")
+                if issue_id in already_retried:
+                    continue
+                already_retried.add(issue_id)
+                _rb_idx += 1
+                outcome = _retry_one(issue_id, "still_open", _rb_idx, _combined_total)
+                if outcome == "resolved":
+                    findings_still_open -= _dup(issue_id)
+                    findings_resolved_by_other += _dup(issue_id)
+                elif outcome == "success":
+                    findings_still_open -= _dup(issue_id)
+                    findings_fixed += _dup(issue_id)
 
         emit_trace_demo(
             run_id,
             "master",
             "MESSAGE",
             f"🔁 Retry phase complete: {retry_attempted} attempted · "
-            f"{retry_fixed} fixed on retry · {retry_failed} still failed/rolled_back",
+            f"{retry_fixed} fixed on retry · {retry_resolved} already resolved by earlier "
+            f"changes · {retry_failed} still failed/rolled_back",
         )
 
     result = {
@@ -975,24 +1192,45 @@ def _fix_node(state: DemoMasterState) -> dict:
         "findings_fixed": findings_fixed,
         "findings_remain": findings_remain,
         "findings_no_fix_needed": findings_no_fix_needed,
+        "findings_resolved_by_other": findings_resolved_by_other,
+        "findings_still_open": findings_still_open,
         "findings_unaddressed": findings_unaddressed,
         "retry_attempted": retry_attempted,
         "retry_fixed": retry_fixed,
+        "retry_resolved": retry_resolved,
         "retry_failed": retry_failed,
         "fix_runs": fix_runs,
     }
     # Trace summary — omit optional buckets when zero to keep it tight
-    _nfn_suffix = f", {findings_no_fix_needed} no-fix-needed" if findings_no_fix_needed else ""
+    _res_suffix = (
+        f", {findings_resolved_by_other} resolved by another package's fix"
+        if findings_resolved_by_other
+        else ""
+    )
+    _nfn_suffix = (
+        f", {findings_no_fix_needed} already clean before this run"
+        if findings_no_fix_needed
+        else ""
+    )
     _un_suffix = f", {findings_unaddressed} unaddressed" if findings_unaddressed else ""
+    _open_suffix = (
+        f", {findings_still_open} still open (rest of their package fixed)"
+        if findings_still_open
+        else ""
+    )
     _retry_suffix = (
-        f" (retry: {retry_fixed}/{retry_attempted} recovered)" if retry_attempted else ""
+        f" (retry: {retry_fixed}/{retry_attempted} fixed"
+        + (f", {retry_resolved} already resolved by earlier changes" if retry_resolved else "")
+        + ")"
+        if retry_attempted
+        else ""
     )
     emit_trace_demo(
         run_id,
         "master",
         "MESSAGE",
         f"Received FIX_DONE — {findings_fixed} fixed, {findings_remain} rolled back"
-        f"{_nfn_suffix}{_un_suffix} (across {len(pkg_rows)} file package(s))"
+        f"{_res_suffix}{_open_suffix}{_nfn_suffix}{_un_suffix} (across {len(pkg_rows)} package(s))"
         f"{_retry_suffix}",
     )
     return {"fix_result": result}
@@ -1019,24 +1257,24 @@ def _summarize_node(state: DemoMasterState) -> dict:
     if fix.get("skipped"):
         fix_summary = "fix stage skipped"
     else:
-        # Finding-level report — user-facing counts. We fold "no-fix-needed"
-        # into "fixed" because almost every no-fix-needed in practice means
-        # "a sibling edit in the same run already cleared this finding" —
-        # treating that as fixed gives an honest end-to-end "we resolved
-        # N findings" number. Original split is preserved in the trace
-        # payload under `fix_result` for anyone who needs the breakdown.
+        # Finding-level report. "Fixed" counts only findings SA-4's re-scan
+        # proved gone after a change made in this run: fixed by their own
+        # package, or by an earlier package that changed the same file.
+        # Findings already clean before the run, and findings a successful
+        # package did not verify (unaddressed), are reported separately.
         f_fixed = fix.get("findings_fixed", 0)
         f_remain = fix.get("findings_remain", 0)
         f_nfn = fix.get("findings_no_fix_needed", 0)
+        f_res = fix.get("findings_resolved_by_other", 0)
         f_un = fix.get("findings_unaddressed", 0)
-        # Fold `no_fix_needed` AND `unaddressed` into the fixed total so the
-        # user-facing message matches what they see in the UI (package.status
-        # and fix_run.status both already say "fixed" for these). The internal
-        # split — no_fix_needed = sibling edit already resolved it; unaddressed
-        # = fix succeeded but post-fix re-scan was scoped to a different rule
-        # — is preserved in the trace payload under fix_result for debugging.
-        total_fixed = f_fixed + f_nfn + f_un
-        fix_summary = f"{total_fixed} fixed · {f_remain} rolled back"
+        f_open = fix.get("findings_still_open", 0)
+        fix_summary = f"{f_fixed + f_res} fixed · {f_remain} rolled back"
+        if f_open:
+            fix_summary += f" · {f_open} still open"
+        if f_nfn:
+            fix_summary += f" · {f_nfn} already clean"
+        if f_un:
+            fix_summary += f" · {f_un} not verified"
 
     emit_trace_demo(
         run_id,

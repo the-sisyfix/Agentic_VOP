@@ -48,6 +48,49 @@ _TEXT_SEARCH_RE = re.compile(r"^\s*(?:!\s*)?(?:grep|egrep|fgrep|rg)\s")
 _SHELL_COMPOSITION_RE = re.compile(r"[|;&`]|\$\(|>")
 
 
+BATCH_COVERED_PREFIX = "__batch_covered_ids__:"
+
+
+def batch_covered_ids(pathway: dict | None) -> list[int]:
+    """Issue ids a batched package covers, from the planner's considerations marker.
+
+    Empty for a single-finding package (no marker).
+    """
+    for note in (pathway or {}).get("considerations") or []:
+        if isinstance(note, str) and note.startswith(BATCH_COVERED_PREFIX):
+            return [
+                int(x) for x in note[len(BATCH_COVERED_PREFIX) :].split(",") if x.strip().isdigit()
+            ]
+    return []
+
+
+def strip_batch_marker(pathway: dict) -> dict:
+    """Drop any covered-ids marker from a pathway's considerations before it is stored.
+
+    The planners make one package per finding, so SA-4 must never see the
+    marker that turns on its multi-finding judging. Considerations are
+    LLM-written text, so the marker is removed rather than trusted.
+    """
+    notes = pathway.get("considerations")
+    if isinstance(notes, list):
+        pathway["considerations"] = [
+            n for n in notes if not (isinstance(n, str) and n.startswith(BATCH_COVERED_PREFIX))
+        ]
+    return pathway
+
+
+def matches_written_by_edit(before: list[str], after: list[str]) -> list[str]:
+    """Matches of the rule after the edit that were not there before it, counted as a multiset.
+
+    A fingerprint present more often after the edit than before means the
+    edit wrote that code: new vulnerable code, or a finding rewritten into a
+    copy of another match. Line shifts do not matter (fingerprints are of code).
+    """
+    from collections import Counter  # noqa: PLC0415
+
+    return list((Counter(after) - Counter(before)).elements())
+
+
 def is_text_assertion(command: str) -> bool:
     """True for a lone grep-family check (e.g. `grep -q 'x' file`), nothing else."""
     cmd = (command or "").strip()
@@ -75,6 +118,12 @@ class BaselineVerdict:
     # {start_line: fingerprint} for every finding of the rule in the file,
     # recorded when the target was proven to be in the scanned state.
     snapshot: dict[int, str] | None = None
+    # A package covering several findings, each identified: issue_id ->
+    # fingerprint. The post-edit re-scan then judges each finding on its own.
+    instances: dict[int, str] | None = None
+    # Fingerprints of every match of the rule before the edit (see
+    # FixContext.rescan_baseline_fps).
+    baseline_fps: tuple[str, ...] | None = None
 
 
 # =============================================================================
@@ -366,6 +415,14 @@ class BaseFixStrategy(ABC):
         """
         ...
 
+    def rollback_succeeded(self, results: list[RollbackResult]) -> bool:
+        """Whether a rollback restored the target (fix run then reads `rolled_back`).
+
+        Default: any step succeeded. Strategies whose rollback has several
+        required parts override this.
+        """
+        return any(r.status == "success" for r in results)
+
     # ============================================================================
     # Authoritative re-scan (fail-closed) — shared by strategies that opt in
     # ============================================================================
@@ -420,7 +477,81 @@ class BaseFixStrategy(ABC):
             if p_verdict is None or not p_verdict.passed:
                 why = (p_verdict.scanner_error if p_verdict else None) or "rule check failed"
                 return BaselineVerdict("error", why, result)
+        unverifiable = self._package_unchanged_but_unreported(ctx, executor)
+        if unverifiable:
+            return BaselineVerdict("error", unverifiable, result)
         return BaselineVerdict("absent", verdict.note, result)
+
+    def _package_unchanged_but_unreported(self, ctx: FixContext, executor: Any) -> str | None:
+        """For a package finding (manifest or image) the scanner no longer reports: still vulnerable?
+
+        Trivy's vulnerability database, not a local rule file, decides which
+        ids it reports, and two scanner hosts can name one advisory
+        differently (a GHSA id on one, the CVE assigned later on the other).
+        "0 instances of this id" proves the finding gone only if the package
+        changed. If the package is still at the scanned version and the
+        scanner still reports it vulnerable under other ids, the finding
+        cannot be verified either way. Returns the reason, or None when the
+        absence is credible (package changed, no longer vulnerable, or the
+        package is unknown so nothing more can be checked).
+        """
+        issue = ctx.issue or {}
+        source = issue.get("source") or ""
+        src = rescan_builder._normalize_source(source)  # noqa: SLF001
+        image = (
+            rescan_builder.image_ref_for(source, ctx.resource_name) if src != "trivy-fs" else None
+        )
+        if src != "trivy-fs" and not image:
+            return None
+        pkg = issue.get("package") if isinstance(issue.get("package"), dict) else {}
+        name, scanned = (pkg or {}).get("name"), (pkg or {}).get("version")
+        if not (isinstance(name, str) and isinstance(scanned, str)):
+            return None
+        if src == "trivy-fs" and not ctx.file_path:
+            return None
+        try:
+            if image:
+                cmd, parse = rescan_builder.build_image_package_vulns_read(
+                    image=image, package=name
+                )
+            else:
+                cmd, parse = rescan_builder.build_package_vulns_read(
+                    file_path=ctx.file_path, package=name
+                )
+        except rescan_builder.BuilderError:
+            return None
+        if not validate_command(cmd, ctx.working_directory).allowed:
+            return None
+        try:
+            r = executor.run_command(
+                cmd, working_directory=ctx.working_directory, timeout_s=self._rescan_timeout_s(ctx)
+            )
+        except (RemoteExecError, CommandTimeoutError):
+            return (
+                "could not list the package's vulnerabilities on the target to confirm the absence"
+            )
+        vulns = parse(r.stdout or "", r.stderr or "", r.exit_code)
+        if vulns is None:
+            return (
+                "could not list the package's vulnerabilities on the target to confirm the absence"
+            )
+        base = (ctx.file_path or "").rsplit("/", 1)[-1]
+        still = [
+            v.vuln_id
+            for v in vulns
+            # An image is judged as a whole; a manifest is the one file:
+            # trivy names fs targets relative to the scanned directory (the
+            # manifest's own), so this manifest is exactly its file name.
+            if v.installed_version == scanned and (image or v.target.removeprefix("./") == base)
+        ]
+        if not still:
+            return None
+        return (
+            f"the target's scanner does not report {issue.get('source_vuln_id')!r}, but "
+            f"{name} is still at the scanned version {scanned} and still reported vulnerable "
+            f"as {still[:5]} — the scanner databases on the scan source and the fix target "
+            "likely name this advisory differently, so the finding cannot be verified"
+        )
 
     def _run_authoritative_rescan(
         self,
@@ -442,6 +573,80 @@ class BaseFixStrategy(ABC):
             phase="post_fix",
         )
         return result
+
+    def _run_authoritative_rescans(
+        self,
+        *,
+        ctx: FixContext,
+        executor: Any,
+        test_name: str,
+        emitted_command: str,
+        emitted_expected: str,
+    ) -> list[ValidationResult]:
+        """The authoritative re-scan, as one verdict per covered finding when they are identified.
+
+        One re-scan. For a package whose covered findings were each identified
+        at baseline (ctx.rescan_instances), each finding passes only if its own
+        code no longer matches the rule; fixes that worked are kept and
+        credited, the rest stay open. Otherwise one verdict, as before.
+        """
+        result, verdict, stdout = self._execute_authoritative_rescan(
+            ctx=ctx,
+            executor=executor,
+            test_name=test_name,
+            emitted_command=emitted_command,
+            emitted_expected=emitted_expected,
+            label="Authoritative re-scan",
+            phase="post_fix",
+        )
+        instances = ctx.rescan_instances
+        if not instances or verdict is None or verdict.scanner_error or result.passed:
+            return [result]  # 0 matches of the rule proves every covered finding gone
+        rule = (ctx.issue or {}).get("source_vuln_id") or ""
+        fps = self._match_fingerprints(ctx, executor, stdout, rule)
+        if fps is None:
+            return [result]
+        written = matches_written_by_edit(ctx.rescan_baseline_fps or [], fps)
+        if written:
+            note = (
+                f"{result.comparison_note} | {len(written)} match(es) of the rule have code that "
+                "was not there before the edit (new, or rewritten but still matching) — no "
+                "covered finding can be credited"
+            )
+            self._emit(ctx, "ERROR", f"   ✗ {note[:400]}")  # type: ignore[attr-defined]
+            return [result.model_copy(update={"comparison_note": note})]
+        remaining = set(fps)
+        out: list[ValidationResult] = []
+        for iid, fp in instances.items():
+            gone = fp not in remaining
+            out.append(
+                result.model_copy(
+                    update={
+                        "test_name": f"{test_name} — finding #{iid}",
+                        "passed": gone,
+                        "instance_scoped": True,
+                        "judged_issue_id": iid,
+                        "comparison_note": (
+                            f"finding #{iid}: its code no longer matches rule {rule!r}"
+                            if gone
+                            else f"finding #{iid}: its code still matches rule {rule!r}"
+                        ),
+                    }
+                )
+            )
+        fixed = sum(1 for v in out if v.passed)
+        self._emit(  # type: ignore[attr-defined]
+            ctx,
+            "MESSAGE" if fixed else "ERROR",
+            f"   {'✓' if fixed == len(out) else '◐' if fixed else '✗'} Per-finding verdict: "
+            f"{fixed}/{len(out)} covered finding(s) fixed"
+            + (
+                f"; still matching: {[v.judged_issue_id for v in out if not v.passed]}"
+                if fixed < len(out)
+                else ""
+            ),
+        )
+        return out
 
     def _execute_authoritative_rescan(
         self,
@@ -513,6 +718,15 @@ class BaseFixStrategy(ABC):
                 )
             elif ctx.rescan_instance in fps:
                 note = f"{note} | this finding's code still matches"
+            elif ctx.rescan_baseline_fps is not None and matches_written_by_edit(
+                ctx.rescan_baseline_fps, fps
+            ):
+                # A match whose code was not there before was written by this
+                # edit: e.g. the finding rewritten but still vulnerable.
+                note = (
+                    f"{note} | a match of the rule has code that was not there before the edit "
+                    "(new, or rewritten but still matching) — not credited"
+                )
             else:
                 passed = True
                 instance_scoped = True
@@ -570,6 +784,9 @@ class BaseFixStrategy(ABC):
         rule = issue.get("source_vuln_id") or ""
         if not rescan_builder.supports_fingerprints(issue.get("source") or ""):
             return BaselineVerdict("present", verdict.note, result)
+        covered = batch_covered_ids(ctx.pathway)
+        if len(covered) > 1:
+            return self._pin_batch_instances(ctx, executor, result, verdict, stdout, rule, covered)
         key = ctx.finding_fingerprint
         if not key:
             return self._observe_scanned_state(ctx, executor, result, verdict, stdout, rule)
@@ -584,7 +801,11 @@ class BaseFixStrategy(ABC):
             )
         if key in fps.values():
             return BaselineVerdict(
-                "present", f"{verdict.note}; this finding is one of them", result, instance=key
+                "present",
+                f"{verdict.note}; this finding is one of them",
+                result,
+                instance=key,
+                baseline_fps=tuple(fps.values()),
             )
         # The rule fires (so the scanner is looking for it), but not on this
         # finding's code: the code was already changed.
@@ -651,6 +872,76 @@ class BaseFixStrategy(ABC):
             result,
             instance=key,
             snapshot=snapshot,
+            baseline_fps=tuple(fps.values()),
+        )
+
+    def _pin_batch_instances(
+        self,
+        ctx: FixContext,
+        executor: Any,
+        result: ValidationResult,
+        verdict: rescan_builder.RescanVerdict,
+        stdout: str,
+        rule: str,
+        covered: list[int],
+    ) -> BaselineVerdict:
+        """A package covering several findings of this rule: identify each one, or judge the rule.
+
+        Each covered finding is identified by its fingerprint (stamped by the
+        scan or recorded earlier) or, when the target is proven to be in the
+        scanned state, by the line the scan reported. If every one is
+        identified, the post-edit re-scan judges each finding on its own; if
+        any is not, the whole rule is judged (every match must be gone).
+        """
+        whole_rule = BaselineVerdict(
+            "present",
+            f"{verdict.note} (package covers {len(covered)} findings of this rule in this "
+            "file — judging the whole rule: every match must be gone)",
+            result,
+        )
+        ranges = rescan_builder.semgrep_rule_ranges(stdout, rule)
+        fps = self._fingerprint_ranges(ctx, executor, ranges) if ranges else None
+        if fps is None:
+            return whole_rule
+        starts = [a for a, _b in ranges or []]
+        scan_lines = sorted(set(ctx.scan_match_lines or []))
+        in_scanned_state = (
+            bool(scan_lines) and len(starts) == len(set(starts)) and sorted(starts) == scan_lines
+        )
+        by_line = {a: fp for (a, _b), fp in fps.items()}
+        known = {int(f["issue_id"]): f for f in ctx.covered_findings or [] if "issue_id" in f}
+        instances: dict[int, str] = {}
+        for iid in covered:
+            f = known.get(iid) or {}
+            fp = f.get("fingerprint")
+            if not fp and in_scanned_state and f.get("line") in by_line:
+                fp = by_line[f["line"]]
+            if not fp:
+                return whole_rule  # one finding cannot be told apart: never guess
+            instances[iid] = fp
+        current = set(fps.values())
+        present = [iid for iid, fp in instances.items() if fp in current]
+        if not present:
+            gone = result.model_copy(
+                update={
+                    "passed": True,
+                    "instance_scoped": True,
+                    "comparison_note": (
+                        f"the code of all {len(covered)} covered findings no longer matches "
+                        f"rule {rule!r} (already changed); {len(current)} other match(es) remain"
+                    ),
+                }
+            )
+            return BaselineVerdict("absent", gone.comparison_note or "", gone)
+        return BaselineVerdict(
+            "present",
+            f"{verdict.note}; package covers {len(covered)} findings of this rule, each "
+            f"identified by its code — {len(present)} present now; each is judged on its own",
+            result,
+            # Only findings present now: one already gone was not fixed by this edit.
+            instances={iid: instances[iid] for iid in present},
+            snapshot=by_line if in_scanned_state else None,
+            baseline_fps=tuple(fps.values()),
         )
 
     def _match_fingerprints(

@@ -25,11 +25,13 @@ import json as _json
 import shlex
 from dataclasses import dataclass
 
-# Runs on the target: python3 -c SCRIPT <before> <after>
-_SCRIPT = (
-    "import ast,builtins,json,sys\n"
-    "def scan(p):\n"
-    "    t=ast.parse(open(p,encoding='utf-8',errors='replace').read())\n"
+# The analysis itself: scan(source_text) -> names used but never bound, or None
+# when a star import makes that unknowable. Shared by the on-target script and
+# the in-process check of a planned edit, so both judge identically.
+_SCAN = (
+    "import ast,builtins\n"
+    "def scan(src):\n"
+    "    t=ast.parse(src)\n"
     "    bound=set(dir(builtins))|{'__file__','__name__','__doc__','__builtins__','__spec__',"
     "'__loader__','__package__','__path__','__annotations__','__module__','__qualname__','__class__'}\n"
     "    used=set()\n"
@@ -48,12 +50,19 @@ _SCRIPT = (
     "            v=getattr(n,attr,None)\n"
     "            if type(n).__name__.startswith('Match') and isinstance(v,str): bound.add(v)\n"
     "    return used-bound\n"
+)
+
+# Runs on the target: python3 -c SCRIPT <before> <after>
+_SCRIPT = _SCAN + (
+    "import json,sys\n"
+    "def read(p):\n"
+    "    return open(p,encoding='utf-8',errors='replace').read()\n"
     "try:\n"
-    "    after=scan(sys.argv[2])\n"
+    "    after=scan(read(sys.argv[2]))\n"
     "except SyntaxError as e:\n"
     "    print(json.dumps({'status':'after_unparseable','detail':str(e)[:200]})); sys.exit(0)\n"
     "try:\n"
-    "    before=scan(sys.argv[1])\n"
+    "    before=scan(read(sys.argv[1]))\n"
     "except SyntaxError:\n"
     "    before='unparseable'\n"
     "if after is None or before is None:\n"
@@ -63,6 +72,25 @@ _SCRIPT = (
     "else:\n"
     "    print(json.dumps({'status':'ok','new_undefined':sorted(after-before)}))\n"
 )
+
+
+def new_undefined_names(before: str, after: str) -> list[str] | None:
+    """Names `after` uses but never binds that `before` did not already lack.
+
+    The same analysis SA-4's post-edit gate runs on the target, applied to
+    source text in-process. None when it cannot judge (a side does not parse,
+    or a star import).
+    """
+    ns: dict = {}
+    exec(_SCAN, ns)  # noqa: S102 — fixed, module-owned source
+    try:
+        a = ns["scan"](after)
+        b = ns["scan"](before)
+    except SyntaxError:
+        return None
+    if a is None or b is None:
+        return None
+    return sorted(a - b)
 
 
 @dataclass(frozen=True)

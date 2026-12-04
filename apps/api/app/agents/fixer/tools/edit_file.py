@@ -42,6 +42,49 @@ import base64
 import json
 
 
+# Whitespace-tolerant fallback, like `git apply --ignore-whitespace`: when the
+# exact text is absent but exactly one run of whole lines matches it with
+# leading/trailing whitespace ignored, replace those lines and re-indent the
+# new text to the file's indentation. Covers a SEARCH text whose indentation
+# was lost (e.g. a block written at the marker's indentation). Kept as source
+# so the on-target executor and the plan-time replay run the same code.
+# Must contain no single quote: it is embedded in a single-quoted shell string.
+_WS_ALIGN_SRC = r"""
+def _ws_align(content, old_text, new_text):
+    file_lines = content.split("\n")
+    old_lines = old_text.split("\n")
+    while old_lines and not old_lines[-1].strip():
+        old_lines.pop()
+    k = len(old_lines)
+    if k == 0 or not any(x.strip() for x in old_lines):
+        return None
+    want = [x.strip() for x in old_lines]
+    hits = [
+        i for i in range(len(file_lines) - k + 1)
+        if [x.strip() for x in file_lines[i:i + k]] == want
+    ]
+    if len(hits) != 1:
+        return None
+    i = hits[0]
+    first = next(j for j in range(k) if old_lines[j].strip())
+    def lead(x):
+        return x[: len(x) - len(x.lstrip())]
+    file_indent = lead(file_lines[i + first])
+    old_indent = lead(old_lines[first])
+    out = []
+    for line in new_text.split("\n"):
+        if line.strip():
+            if old_indent and line.startswith(old_indent):
+                line = line[len(old_indent):]
+            line = file_indent + line
+        out.append(line)
+    return "\n".join(file_lines[:i] + out + file_lines[i + k:])
+"""
+_ws_namespace: dict = {}
+exec(_WS_ALIGN_SRC, _ws_namespace)  # noqa: S102 — our own constant source, run locally and on target
+ws_aligned_edit = _ws_namespace["_ws_align"]
+
+
 # The Python one-liner that runs on the target via SSM. Reads the file,
 # validates old_text matches exactly once, auto-preserves indentation for
 # multi-line new_text, writes with new_text substituted.
@@ -57,7 +100,7 @@ import json
 # Fix: detect the leading whitespace of the line where old_text starts.
 # Prepend that indent to every line of new_text EXCEPT the first (first
 # already sits where old_text sits). NO-OP for single-line edits.
-_EXECUTOR_SCRIPT = r"""
+_EXECUTOR_SCRIPT_BODY = r"""
 import base64, os, sys
 path = os.environ["EDIT_PATH"]
 old_text = base64.b64decode(os.environ["EDIT_OLD_B64"]).decode("utf-8")
@@ -70,6 +113,12 @@ except FileNotFoundError:
     sys.exit(2)
 count = content.count(old_text)
 if count == 0:
+    aligned = _ws_align(content, old_text, new_text)
+    if aligned is not None:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(aligned)
+        print(f"EDIT_OK: {path} — matched ignoring indentation; re-indented to the file")
+        sys.exit(0)
     # Not necessarily an error — the file may already be at the desired
     # state (prior edit landed, or scanner reported drift). Use SKIPPED
     # phrasing so trace consumers can distinguish "we tried and old_text
@@ -104,6 +153,38 @@ with open(path, "w", encoding="utf-8") as f:
     f.write(new_content)
 print(f"EDIT_OK: {path} — {len(old_text)} chars replaced with {len(new_text)} chars")
 """.strip()
+_EXECUTOR_SCRIPT = (_WS_ALIGN_SRC.strip() + "\n" + _EXECUTOR_SCRIPT_BODY).strip()
+assert "'" not in _EXECUTOR_SCRIPT, "executor script must not contain single quotes"
+
+
+def apply_edit(content: str, old_text: str, new_text: str) -> str | None:
+    """The file content after an #EDIT_FILE, exactly as the on-target executor writes it.
+
+    None when the executor would refuse (old_text absent or not unique). Mirrors
+    _EXECUTOR_SCRIPT, including its indentation of multi-line new_text, so plan
+    checks replay edits the way SA-4 applies them.
+    """
+    count = content.count(old_text)
+    if count == 0:
+        return ws_aligned_edit(content, old_text, new_text)
+    if count != 1:
+        return None
+    if "\n" in new_text:
+        match_idx = content.find(old_text)
+        line_start = content.rfind("\n", 0, match_idx) + 1
+        leading_ws = ""
+        for ch in content[line_start:match_idx]:
+            if ch in (" ", "\t"):
+                leading_ws += ch
+            else:
+                break
+        if leading_ws:
+            lines = new_text.split("\n")
+            for i in range(1, len(lines)):
+                if lines[i] and not lines[i].startswith((" ", "\t")):
+                    lines[i] = leading_ws + lines[i]
+            new_text = "\n".join(lines)
+    return content.replace(old_text, new_text, 1)
 
 
 # Marker the LLM emits so CodeEditStrategy knows to parse the block as a
@@ -154,6 +235,99 @@ print(f"VERIFY_OK: pattern absent from {path}")
 """.strip()
 
 
+# ----------------------------------------------------------------------------
+# Block form — no escaping. Code is full of quotes and backslashes; embedding it
+# in a JSON string that itself sits inside SA-3's JSON output needs two levels
+# of escaping, which LLMs get wrong. The block form carries the text verbatim:
+#
+#   #EDIT_FILE /abs/path            #VERIFY_ABSENT /abs/path
+#   <<<<<<< SEARCH                  <<<<<<< ABSENT
+#   exact current text              exact text that must be gone
+#   =======                         >>>>>>> END
+#   replacement text
+#   >>>>>>> REPLACE
+#
+# The indentation of the marker line is the block's own indentation (SA-3
+# indents Command blocks) and is removed from every line; a content line
+# indented less is malformed. The JSON form is still accepted.
+# ----------------------------------------------------------------------------
+_BLOCK_SEARCH = "<<<<<<< SEARCH"
+_BLOCK_SPLIT = "======="
+_BLOCK_REPLACE = ">>>>>>> REPLACE"
+_BLOCK_ABSENT = "<<<<<<< ABSENT"
+_BLOCK_END = ">>>>>>> END"
+
+
+def _block_header(step_text: str, marker: str) -> tuple[str, str, list[str]] | None:
+    """(indent, path, following lines) when the marker line is `<marker> /abs/path`."""
+    lines = step_text.split("\n")
+    for i, line in enumerate(lines):
+        pos = line.find(marker)
+        if pos < 0:
+            continue
+        rest = line[pos + len(marker) :].strip()
+        if not rest.startswith("/"):
+            return None  # JSON form
+        prefix = line[:pos]
+        indent = prefix[: len(prefix) - len(prefix.lstrip())]
+        return indent, rest, lines[i + 1 :]
+    return None
+
+
+def _block_sections(indent: str, lines: list[str], opener: str, closers: list[str]) -> list[str]:
+    """The verbatim text between `opener` and each closer line, in order."""
+    out: list[str] = []
+    current: list[str] | None = None
+    expect = [opener, *closers]
+    for raw in lines:
+        if raw.startswith(indent):
+            line = raw[len(indent) :]
+        elif not raw.strip():
+            line = ""
+        elif current is None:
+            continue  # prose before the block
+        else:
+            raise ValueError("block line is indented less than its marker line")
+        if line.rstrip() == expect[0]:
+            if current is not None:
+                out.append("\n".join(current))
+            expect.pop(0)
+            if not expect:
+                return out
+            current = []
+            continue
+        if current is not None:
+            current.append(line)
+    raise ValueError(f"block is missing its {expect[0]!r} line")
+
+
+def _parse_edit_block(step_text: str) -> dict[str, str] | None:
+    head = _block_header(step_text, EDIT_FILE_MARKER)
+    if head is None:
+        return None
+    indent, path, lines = head
+    (body,) = _block_sections(indent, lines, _BLOCK_SEARCH, [_BLOCK_REPLACE])
+    parts = body.split("\n")
+    splits = [i for i, ln in enumerate(parts) if ln.rstrip() == _BLOCK_SPLIT]
+    if len(splits) != 1:
+        # A text that itself contains a '=======' line cannot be split safely.
+        raise ValueError(
+            f"block must have exactly one {_BLOCK_SPLIT!r} line between SEARCH and REPLACE "
+            f"(found {len(splits)}); use the JSON form for text containing that line"
+        )
+    i = splits[0]
+    return {"path": path, "old_text": "\n".join(parts[:i]), "new_text": "\n".join(parts[i + 1 :])}
+
+
+def _parse_verify_block(step_text: str) -> dict[str, str] | None:
+    head = _block_header(step_text, VERIFY_ABSENT_MARKER)
+    if head is None:
+        return None
+    indent, path, lines = head
+    (pattern,) = _block_sections(indent, lines, _BLOCK_ABSENT, [_BLOCK_END])
+    return {"path": path, "pattern": pattern}
+
+
 def parse_verify_absent_spec(step_text: str) -> dict[str, str] | None:
     """Extract {path, pattern} from a step's Command block if it starts
     with the #VERIFY_ABSENT marker. Returns None if marker not present.
@@ -161,6 +335,9 @@ def parse_verify_absent_spec(step_text: str) -> dict[str, str] | None:
     """
     if VERIFY_ABSENT_MARKER not in step_text:
         return None
+    block = _parse_verify_block(step_text)
+    if block is not None:
+        return _check_verify_spec(block)
     import json  # noqa: PLC0415
 
     after = step_text.split(VERIFY_ABSENT_MARKER, 1)[1].strip()
@@ -196,6 +373,10 @@ def parse_verify_absent_spec(step_text: str) -> dict[str, str] | None:
         spec = json.loads(after[start:end])
     except json.JSONDecodeError as e:
         raise ValueError(f"VERIFY_ABSENT JSON parse failed: {e}") from e
+    return _check_verify_spec(spec)
+
+
+def _check_verify_spec(spec: dict) -> dict[str, str]:
     for field in ("path", "pattern"):
         if field not in spec:
             raise ValueError(f"VERIFY_ABSENT missing required field: {field!r}")
@@ -240,6 +421,9 @@ def parse_edit_spec(step_text: str) -> dict[str, str] | None:
     """
     if EDIT_FILE_MARKER not in step_text:
         return None
+    block = _parse_edit_block(step_text)
+    if block is not None:
+        return _check_edit_spec(block)
     # Take everything after the marker until end-of-block. Strip trailing fence.
     after = step_text.split(EDIT_FILE_MARKER, 1)[1].strip()
     # Trim trailing markdown fence if present
@@ -280,6 +464,10 @@ def parse_edit_spec(step_text: str) -> dict[str, str] | None:
         spec = json.loads(raw_json)
     except json.JSONDecodeError as e:
         raise ValueError(f"EDIT_FILE JSON parse failed: {e}") from e
+    return _check_edit_spec(spec)
+
+
+def _check_edit_spec(spec: dict) -> dict[str, str]:
     for field in ("path", "old_text", "new_text"):
         if field not in spec:
             raise ValueError(f"EDIT_FILE missing required field: {field!r}")

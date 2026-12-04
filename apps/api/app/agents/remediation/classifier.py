@@ -139,6 +139,38 @@ def _canonical_source(source: str) -> str:
 
 # Purl ecosystems that indicate OS-level packages (base image / host).
 _OS_PURL_PREFIXES = ("pkg:apk", "pkg:deb", "pkg:rpm")
+
+# Trivy's `Type` for language-ecosystem packages (as opposed to OS packages:
+# debian, ubuntu, alpine, redhat, ...). Inside a container image the two are
+# fixed differently: an OS package by the image's package manager or base
+# image, a language package where the Dockerfile installs it.
+_LANGUAGE_PKG_TYPES = frozenset(
+    {
+        "python-pkg", "pip", "pipenv", "poetry", "uv", "conda-pkg",
+        "node-pkg", "npm", "yarn", "pnpm", "bun",
+        "jar", "pom", "gradle", "sbt",
+        "gobinary", "gomod",
+        "gemspec", "bundler",
+        "cargo", "rust-binary",
+        "composer", "composer-vendor",
+        "nuget", "dotnet-core", "packages-props",
+        "conan", "cocoapods", "swift", "pub", "hex", "mix",
+    }
+)  # fmt: skip
+_PEP440_PKG_TYPES = frozenset({"python-pkg", "pip", "pipenv", "poetry", "uv", "conda-pkg"})
+
+
+def is_language_package_type(pkg_type: str | None) -> bool:
+    """Whether a Trivy package type is a language package (pip, npm, jar, ...)."""
+    return (pkg_type or "").strip().lower() in _LANGUAGE_PKG_TYPES
+
+
+def is_pep440_package_type(pkg_type: str | None) -> bool:
+    """Whether a Trivy package type uses Python (PEP 440) versions."""
+    return (pkg_type or "").strip().lower() in _PEP440_PKG_TYPES
+
+
+_IMAGE_SOURCE_PREFIXES = ("trivy-image", "grype-image", "snyk-container")
 # Purl ecosystems that indicate application-level packages.
 _APP_PURL_PREFIXES = (
     "pkg:npm",
@@ -295,9 +327,19 @@ def classify_finding(issue: dict, raw: dict | None = None) -> Family:
     # apt/docker rebuild). The fix shape for these is always os_vulnerability:
     #   - trivy-image → rebuild container with updated base pkgs
     #   - trivy-os / trivy-os-al2 / tenable / qualys → apt/yum upgrade on host
+    if source.startswith(_IMAGE_SOURCE_PREFIXES):
+        # Every image scanner alike, from the package the scanner reports:
+        # a language package installed in the image is a dependency finding,
+        # anything else (an OS package) an OS vulnerability. Decided before
+        # the CWE rule, which would read a package's CWE (e.g. Jinja2's
+        # CWE-79) as an application code flaw.
+        pkg_type = (raw or {}).get("type") or (raw or {}).get("Type")
+        if is_language_package_type(pkg_type) or (
+            not pkg_type and purl.startswith(_APP_PURL_PREFIXES)
+        ):
+            return "vulnerable_dependency"
+        return "os_vulnerability"
     if source in (
-        "trivy-image",
-        "trivy-image-php",
         "trivy-os",
         "trivy-os-al2",
         "snyk-container",
