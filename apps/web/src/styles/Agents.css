@@ -346,10 +346,16 @@
   color: #FCA5A5;
 }
 
-.trace-btn-stop:hover {
+.trace-btn-stop:hover:not(:disabled) {
   background: #7F1D1D;
   border-color: #B91C1C;
   color: #FFFFFF;
+}
+
+/* Several runs active and none picked in the run filter — Stop would be ambiguous. */
+.trace-btn-stop:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .trace-stream {
@@ -445,6 +451,67 @@
   font-size: 12px;
   color: #CBD5E1;
   min-width: 0;
+}
+
+/* Run tag — one colour per pipeline run so concurrent runs can be told
+   apart in the shared trace stream. Click filters the stream to that run. */
+.trace-run-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--run-border);
+  background: var(--run-bg);
+  color: var(--run-fg);
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.trace-run-tag:hover {
+  border-color: var(--run-fg);
+}
+
+.run-color-0 { --run-fg: #7DD3FC; --run-bg: rgba(56, 189, 248, 0.12); --run-border: rgba(56, 189, 248, 0.35); }
+.run-color-1 { --run-fg: #FCA5A5; --run-bg: rgba(248, 113, 113, 0.12); --run-border: rgba(248, 113, 113, 0.35); }
+.run-color-2 { --run-fg: #86EFAC; --run-bg: rgba(74, 222, 128, 0.12); --run-border: rgba(74, 222, 128, 0.35); }
+.run-color-3 { --run-fg: #FDE68A; --run-bg: rgba(250, 204, 21, 0.12); --run-border: rgba(250, 204, 21, 0.35); }
+.run-color-4 { --run-fg: #F9A8D4; --run-bg: rgba(244, 114, 182, 0.12); --run-border: rgba(244, 114, 182, 0.35); }
+.run-color-5 { --run-fg: #C4B5FD; --run-bg: rgba(167, 139, 250, 0.12); --run-border: rgba(167, 139, 250, 0.35); }
+
+/* "Showing run X" banner above the agent cards when the run filter is set. */
+.agents-run-scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 8px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--run-border);
+  background: var(--run-bg);
+  color: var(--run-fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.agents-run-scope span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agents-run-scope button {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
 .trace-type-badge {

@@ -91,7 +91,9 @@ def emit_trace_demo(
     from .trace import _trace_logger  # noqa: PLC0415
 
     line = f"[{agent}] [{event_type}] {message}"
-    _trace_logger.info(f"[DEMO] {line}")
+    # Shared log carries the short run id so concurrent runs can be told apart;
+    # the per-run file below already is one run.
+    _trace_logger.info(f"[DEMO] [{(run_id or '-')[:8]}] {line}")
 
     # Per-run log (best-effort, fail-open)
     per_run = _get_per_run_logger(run_id)

@@ -57,6 +57,35 @@ function mapTraceRow(row) {
   }
 }
 
+// ----- Run identity helpers -----
+// Several pipelines can run at once, so every trace line carries a tag
+// naming its run. The 8-char short id matches the backend log file
+// (`[5fb8bfa4] [sub-agent-1] ...`) and the API's busy messages.
+const RUN_COLOR_COUNT = 6
+
+function runShortId(runId) {
+  return runId ? String(runId).slice(0, 8) : '—'
+}
+
+// Stable per run (derived from the id, not list position), so a run keeps
+// its colour as other runs start and finish.
+function runColor(runId) {
+  const n = parseInt(String(runId || '').slice(0, 8), 16)
+  return Number.isNaN(n) ? 0 : n % RUN_COLOR_COUNT
+}
+
+function runScanners(run) {
+  const scanners = (run?.targets?.scanners || []).map((s) => stripEc2(s))
+  if (scanners.length === 0) return ''
+  if (scanners.length <= 2) return scanners.join(', ')
+  return `${scanners.slice(0, 2).join(', ')} +${scanners.length - 2}`
+}
+
+function runLabel(runId, run) {
+  const scanners = runScanners(run)
+  return scanners ? `${runShortId(runId)} · ${scanners}` : runShortId(runId)
+}
+
 export default function Agents() {
   // Trace events are per-pipeline-mode (real vs demo). Keep caches keyed
   // per mode so toggling never shows the other mode's traces during the
@@ -78,6 +107,8 @@ export default function Agents() {
   const [runs, setRuns] = useState([])
   const [selectedAgent, setSelectedAgent] = useState('all')
   const [selectedEventType, setSelectedEventType] = useState('all')
+  // 'all' or one run_id — scopes both the trace stream and the agent cards.
+  const [selectedRun, setSelectedRun] = useState('all')
   const [searchTerm, setSearchTerm] = useState('')
   const [selectedTrace, setSelectedTrace] = useState(null)
   const [autoScroll, setAutoScroll] = useState(true)
@@ -146,6 +177,7 @@ export default function Agents() {
     setTraceEvents([])
     setRuns([])
     setSelectedTrace(null)
+    setSelectedRun('all')
 
     if (pipelineMode === 'demo') {
       // ----- Demo mode: poll backend endpoints (no realtime on demo schema) -----
@@ -382,36 +414,50 @@ export default function Agents() {
     return () => clearTimeout(t)
   }, [resetToast])
 
+  const runsById = useMemo(() => {
+    const m = new Map()
+    for (const r of runs) m.set(r.run_id, r)
+    return m
+  }, [runs])
+
   // ----- Derived: agents (master + 4 sub-agents with live status) -----
   // "working" = the agent has emitted at least one trace event for an
   // actively running run. Stays green for the entire duration of the run,
   // not just 30s after the last event (SA-4 can take 60s+ between events
   // during terraform apply).
+  //
+  // Scoped by the run filter: with one run selected the cards follow only
+  // that run; with "All runs" they show each agent's newest step across the
+  // active runs, tagged with the run it belongs to.
   const agents = useMemo(() => {
     const activeRunIds = new Set(
       runs.filter((r) => r.status === 'running').map((r) => r.run_id)
     )
+    const scopedRunIds =
+      selectedRun === 'all'
+        ? activeRunIds
+        : new Set(activeRunIds.has(selectedRun) ? [selectedRun] : [])
 
-    const isActiveInRun = (agentName) => {
-      if (activeRunIds.size === 0) return false
-      return traceEvents.some(
-        (e) => e.from === agentName && activeRunIds.has(e.runId)
-      )
-    }
+    // traceEvents is newest-first in both modes, so the first match is the latest.
+    const activeEventsFor = (agentName) =>
+      traceEvents.filter((e) => e.from === agentName && scopedRunIds.has(e.runId))
 
-    const lastEventFor = (agentName) => {
-      const events = traceEvents.filter((e) => e.from === agentName)
-      return events[events.length - 1] || null
-    }
+    const isActiveInRun = (agentName) => activeEventsFor(agentName).length > 0
 
     // Only show the current task when the agent is actively working in a
     // run that's still in progress. Otherwise the card would keep showing
     // the stale last message long after the run finished, making it look
     // like something's happening when it isn't.
     const liveTask = (agentName) => {
-      if (!isActiveInRun(agentName)) return null
-      const ev = lastEventFor(agentName)
-      return stripEc2(ev?.message) || null
+      const events = activeEventsFor(agentName)
+      if (events.length === 0) return null
+      const latest = events[0]
+      const message = stripEc2(latest.message) || null
+      if (!message || selectedRun !== 'all') return message
+      // Several runs may be in flight: say which one this step belongs to.
+      const otherRuns = new Set(events.map((e) => e.runId)).size - 1
+      const more = otherRuns > 0 ? ` (+${otherRuns} other run${otherRuns > 1 ? 's' : ''})` : ''
+      return `[${runShortId(latest.runId)}] ${message}${more}`
     }
 
     return [
@@ -451,7 +497,7 @@ export default function Agents() {
         currentTask: liveTask('sub-agent-4'),
       },
     ]
-  }, [runs, traceEvents])
+  }, [runs, traceEvents, selectedRun])
 
   // ----- Derived: live KPI stats for the 4 cards at the top -----
   const stats = useMemo(() => {
@@ -514,6 +560,23 @@ export default function Agents() {
     )
   }, [agents])
 
+  // Run filter: active runs first (the ones worth isolating), then recent ones.
+  const runFilterOptions = useMemo(() => {
+    const isActive = (r) => r.status === 'running' || r.status === 'queued'
+    const ordered = [...runs.filter(isActive), ...runs.filter((r) => !isActive(r)).slice(0, 15)]
+    const opts = [{ key: 'all', label: 'All runs' }].concat(
+      ordered.map((r) => ({
+        key: r.run_id,
+        label: `${isActive(r) ? '● ' : ''}${runLabel(r.run_id, r)} — ${r.status}`,
+      }))
+    )
+    // Keep a selected run listed even after it scrolls out of the recent window.
+    if (selectedRun !== 'all' && !opts.some((o) => o.key === selectedRun)) {
+      opts.push({ key: selectedRun, label: runLabel(selectedRun, runsById.get(selectedRun)) })
+    }
+    return opts
+  }, [runs, runsById, selectedRun])
+
   const filteredEvents = useMemo(() => {
     // Hide "LLM call — prompt: ... tokens" lines for sub-agents 1/2/3 —
     // they flood the trace with no actionable signal. SA-4 keeps them
@@ -524,6 +587,7 @@ export default function Agents() {
       if (_NOISY_LLM_AGENTS.has(ev.from) && _NOISY_LLM_PATTERN.test(ev.message || '')) {
         return false
       }
+      const matchesRun = selectedRun === 'all' || ev.runId === selectedRun
       const matchesAgent =
         selectedAgent === 'all' ||
         ev.from === selectedAgent ||
@@ -534,9 +598,9 @@ export default function Agents() {
         searchTerm === '' ||
         ev.taskId?.toLowerCase().includes(searchTerm.toLowerCase()) ||
         ev.message?.toLowerCase().includes(searchTerm.toLowerCase())
-      return matchesAgent && matchesType && matchesSearch
+      return matchesRun && matchesAgent && matchesType && matchesSearch
     })
-  }, [traceEvents, selectedAgent, selectedEventType, searchTerm])
+  }, [traceEvents, selectedRun, selectedAgent, selectedEventType, searchTerm])
 
   const masterAgents = agents.filter(a => a.role === 'master')
   const subAgents = agents.filter(a => a.role === 'sub')
@@ -574,15 +638,28 @@ export default function Agents() {
     // Wire to your backend when ready
   }
 
+  // Which run Stop acts on. With several runs in flight, "the first active
+  // run" could be someone else's — so stop the run picked in the run filter,
+  // or the only active run; with more than one and none picked, Stop is
+  // disabled until the user chooses.
+  const activeRunsList = runs.filter(r => r.status === 'running' || r.status === 'queued')
+  const stopTarget =
+    selectedRun !== 'all'
+      ? activeRunsList.find(r => r.run_id === selectedRun) || null
+      : activeRunsList.length === 1
+        ? activeRunsList[0]
+        : null
+
   const handleStopActiveRun = async () => {
-    const activeRun = runs.find(r => r.status === 'running' || r.status === 'queued')
+    const activeRun = stopTarget
     if (!activeRun) return
+    const runName = runLabel(activeRun.run_id, activeRun)
 
     // Demo runs use a different endpoint (writes to demo.agent_runs) and
     // skip the issue-delete step (demo issues are transient per run).
     if (pipelineMode === 'demo') {
       const ok = window.confirm(
-        `Stop the running demo pipeline?\n\n` +
+        `Stop demo run ${runName}?\n\n` +
         `This will:\n` +
         `  • Set cancellation_requested on the demo run\n` +
         `  • SA-4 watchdog will abort in-flight fix within seconds\n` +
@@ -613,7 +690,7 @@ export default function Agents() {
     // Real-mode stop — original behavior (cleans issues + resets watermark).
     const scanners = (activeRun.targets?.scanners || []).join(', ') || 'this scanner'
     const ok = window.confirm(
-      `Stop the running fetch?\n\n` +
+      `Stop run ${runName}?\n\n` +
       `This will:\n` +
       `  • Halt the fetch immediately\n` +
       `  • DELETE all issues and raw_findings for ${scanners}\n` +
@@ -865,6 +942,16 @@ export default function Agents() {
               </div>
 
               <div className="agents-list">
+                {selectedRun !== 'all' && (
+                  <div className={`agents-run-scope run-color-${runColor(selectedRun)}`}>
+                    <span>
+                      Showing run {runLabel(selectedRun, runsById.get(selectedRun))}
+                    </span>
+                    <button type="button" onClick={() => setSelectedRun('all')}>
+                      All runs
+                    </button>
+                  </div>
+                )}
                 <div className="agents-group-label">Master</div>
                 {masterAgents.length === 0 ? (
                   <div className="agents-empty-row">No master agent registered</div>
@@ -934,6 +1021,20 @@ export default function Agents() {
 
                   <select
                     className="trace-select"
+                    value={selectedRun}
+                    onChange={(e) => setSelectedRun(e.target.value)}
+                    title="Show one pipeline run"
+                    aria-label="Filter by run"
+                  >
+                    {runFilterOptions.map(opt => (
+                      <option key={opt.key} value={opt.key}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    className="trace-select"
                     value={selectedAgent}
                     onChange={(e) => setSelectedAgent(e.target.value)}
                   >
@@ -971,13 +1072,16 @@ export default function Agents() {
                       <path d="M19 6l-2 14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L5 6"></path>
                     </svg>
                   </button>
-                  {runs.some(r => r.status === 'running' || r.status === 'queued') && (
+                  {activeRunsList.length > 0 && (
                     <button
                       className="trace-btn trace-btn-stop"
                       onClick={handleStopActiveRun}
-                      title={pipelineMode === 'demo'
-                        ? 'Cancel the running demo pipeline — SA-4 watchdog aborts in-flight fix; env2 lease releases'
-                        : 'Stop the running fetch and wipe its scanner\'s data'}
+                      disabled={!stopTarget}
+                      title={!stopTarget
+                        ? `${activeRunsList.length} runs are active — pick one in the run filter to stop it`
+                        : pipelineMode === 'demo'
+                          ? `Cancel demo run ${runLabel(stopTarget.run_id, stopTarget)} — SA-4 watchdog aborts in-flight fix; env2 lease releases`
+                          : `Stop run ${runLabel(stopTarget.run_id, stopTarget)} and wipe its scanner's data`}
                     >
                       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
                         <rect x="6" y="6" width="12" height="12" rx="1"></rect>
@@ -1023,6 +1127,19 @@ export default function Agents() {
                         <span className="arrow-to">{ev.toName || ev.to || '—'}</span>
                       </div>
                       <div className="trace-event-body">
+                        {ev.runId && (
+                          <button
+                            type="button"
+                            className={`trace-run-tag run-color-${runColor(ev.runId)}`}
+                            title={`Run ${ev.runId} — click to show only this run`}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setSelectedRun(ev.runId)
+                            }}
+                          >
+                            {runLabel(ev.runId, runsById.get(ev.runId))}
+                          </button>
+                        )}
                         <span className={`trace-type-badge ${getEventClass(ev.type)}`}>
                           {ev.type || 'message'}
                         </span>
@@ -1054,6 +1171,12 @@ export default function Agents() {
                   </button>
                 </div>
                 <dl className="trace-detail-grid">
+                  <dt>Run</dt>
+                  <dd>
+                    {selectedTrace.runId
+                      ? `${selectedTrace.runId}${runScanners(runsById.get(selectedTrace.runId)) ? ` · ${runScanners(runsById.get(selectedTrace.runId))}` : ''}`
+                      : '—'}
+                  </dd>
                   <dt>Task ID</dt>
                   <dd>{selectedTrace.taskId || '—'}</dd>
                   <dt>Type</dt>

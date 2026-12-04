@@ -31,8 +31,9 @@ def emit_trace(
     payload: dict[str, Any] | None = None,
 ) -> None:
     """Insert one row into agent_trace_events. Realtime pushes it to subscribed clients."""
-    # Log to file + console
-    _trace_logger.info(f"[{agent}] [{event_type}] {message}")
+    # Log to file + console. The short run id lets concurrent runs be told
+    # apart: `grep '\[5fb8bfa4\]' logs/agent_trace.log` gives one run's steps.
+    _trace_logger.info(f"[{(run_id or '-')[:8]}] [{agent}] [{event_type}] {message}")
 
     # Write to DB (for UI)
     sb = supabase_admin()
