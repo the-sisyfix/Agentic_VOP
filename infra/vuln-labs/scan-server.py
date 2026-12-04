@@ -50,6 +50,29 @@ def ensure_results_dir():
     os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
+def _code_fingerprint(path, start, end):
+    """SHA-256 of a finding's matched lines, whitespace-collapsed.
+
+    Identifies one finding among several matches of the same rule, stable
+    across line shifts, without storing the code (which may be a secret).
+    MUST stay identical to apps/api/.../rescan_builder.code_fingerprint.
+    Returns None when the lines cannot be read.
+    """
+    import hashlib
+
+    try:
+        if not path or not isinstance(start, int) or not isinstance(end, int) or start < 1 or end < start:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+        if end > len(lines):
+            return None
+        text = " ".join(" ".join(lines[start - 1 : end]).split())
+        return hashlib.sha256(text.encode()).hexdigest()
+    except Exception:
+        return None
+
+
 def run_checkov():
     """Run Checkov and cache only the 3 key findings (1 per resource type)."""
     TARGET_CHECKS = {
@@ -129,229 +152,20 @@ def run_semgrep():
     try:
         # Write a local rules file to avoid dependency on Semgrep registry
         rules_file = os.path.join(RESULTS_DIR, "semgrep-rules.yaml")
-        with open(rules_file, "w") as rf:
-            rf.write("""rules:
-  # --- SQL Injection (CWE-89) ---
-  - id: sql-injection-format-string
-    patterns:
-      - pattern-either:
-          - pattern: $CONN.execute(f"...{$VAR}...")
-          - pattern: $CONN.execute("..." + $VAR + "...")
-    message: >
-      SQL injection via string formatting. Use parameterized queries instead.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-89"]
-      owasp: ["A03:2021 - Injection"]
-      confidence: HIGH
-
-  - id: sql-injection-fstring-variable
-    patterns:
-      - pattern-either:
-          - pattern: |
-              $QUERY = f"...{$VAR}..."
-              ...
-              $CURSOR = $CONN.execute($QUERY)
-          - pattern: |
-              $QUERY = "..." + $VAR + "..."
-              ...
-              $CURSOR = $CONN.execute($QUERY)
-    message: >
-      SQL injection via string formatting in variable. Use parameterized queries.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-89"]
-      owasp: ["A03:2021 - Injection"]
-      confidence: HIGH
-
-  # --- XSS / Reflected Input (CWE-79) ---
-  - id: xss-render-template-string
-    patterns:
-      - pattern-either:
-          - pattern: render_template_string("..." + $VAR + "...")
-          - pattern: render_template_string(f"...{$VAR}...")
-    message: >
-      XSS via unsanitized user input in render_template_string. Escape user input.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-79"]
-      owasp: ["A03:2021 - Injection"]
-      confidence: HIGH
-
-  - id: xss-formatted-html-response
-    pattern: |
-      $HTML = f"...{$VAR}..."
-      ...
-      return render_template_string($HTML)
-    message: >
-      XSS via user input embedded in HTML string passed to render_template_string.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-79"]
-      owasp: ["A03:2021 - Injection"]
-      confidence: HIGH
-
-  # --- Flask Debug Mode (CWE-489) ---
-  - id: flask-debug-enabled
-    pattern: $APP.run(..., debug=True, ...)
-    message: Flask debug mode enabled in production.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-489"]
-      owasp: ["A05:2021 - Security Misconfiguration"]
-
-  # --- Hardcoded Secrets (CWE-798) ---
-  - id: hardcoded-secret-key
-    patterns:
-      - pattern-either:
-          - pattern: SECRET_KEY = "..."
-          - pattern: API_TOKEN = "..."
-          - pattern: DB_PASSWORD = "..."
-          - pattern: AWS_ACCESS_KEY_ID = "..."
-          - pattern: AWS_SECRET_ACCESS_KEY = "..."
-    message: >
-      Hardcoded credential or secret in source code. Use environment variables.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-798"]
-      owasp: ["A07:2021 - Identification and Authentication Failures"]
-
-  # --- Weak Hashing (CWE-328) ---
-  - id: weak-hash-md5
-    pattern: hashlib.md5(...)
-    message: >
-      Weak hash algorithm MD5 used. Use SHA-256 or bcrypt for password hashing.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-328"]
-      owasp: ["A02:2021 - Cryptographic Failures"]
-
-  - id: weak-hash-sha1
-    pattern: hashlib.sha1(...)
-    message: >
-      Weak hash algorithm SHA1 used. Use SHA-256 or stronger for security tokens.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-328"]
-      owasp: ["A02:2021 - Cryptographic Failures"]
-
-  # --- Path Traversal (CWE-22) ---
-  - id: path-traversal-open
-    patterns:
-      - pattern-either:
-          - pattern: open(os.path.join($DIR, $USERINPUT), ...)
-          - pattern: send_file(open(os.path.join($DIR, $USERINPUT), ...), ...)
-    message: >
-      Path traversal — user-controlled filename passed to os.path.join + open.
-      Validate that the resolved path stays within the intended directory.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-22"]
-      owasp: ["A01:2021 - Broken Access Control"]
-
-  # --- Unrestricted File Upload (CWE-434) ---
-  - id: unrestricted-file-upload
-    pattern: $FILE.save(os.path.join($DIR, $FILE.filename))
-    message: >
-      Unrestricted file upload — file saved with user-supplied filename without
-      extension or content-type validation.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-434"]
-      owasp: ["A04:2021 - Insecure Design"]
-
-  # --- SSRF (CWE-918) ---
-  - id: ssrf-requests-get
-    pattern: requests.get($URL)
-    message: >
-      SSRF — user-controlled URL passed to requests.get. Validate against an allowlist.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-918"]
-      owasp: ["A10:2021 - Server-Side Request Forgery"]
-
-  - id: ssrf-urllib-urlopen
-    pattern: urllib.request.urlopen($URL)
-    message: >
-      SSRF — user-controlled URL passed to urllib.request.urlopen.
-      Validate against an allowlist.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-918"]
-      owasp: ["A10:2021 - Server-Side Request Forgery"]
-
-  # --- Command Injection (CWE-78) ---
-  - id: command-injection-os-system
-    pattern: os.system("..." + $VAR)
-    message: >
-      Command injection via os.system with concatenated user input.
-      Use subprocess with a list of arguments instead.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-78"]
-      owasp: ["A03:2021 - Injection"]
-      confidence: HIGH
-
-  - id: command-injection-subprocess-shell
-    pattern: subprocess.run($CMD, shell=True, ...)
-    message: >
-      Command injection risk — subprocess.run with shell=True.
-      Use shell=False and pass arguments as a list.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-78"]
-      owasp: ["A03:2021 - Injection"]
-
-  # --- Insecure Deserialization (CWE-502) ---
-  - id: insecure-deserialization-pickle
-    pattern: pickle.loads(...)
-    message: >
-      Insecure deserialization — pickle.loads on potentially untrusted data.
-      Use json.loads or a safe serialization format.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-502"]
-      owasp: ["A08:2021 - Software and Data Integrity Failures"]
-
-  # --- Weak Random (CWE-330) ---
-  - id: weak-random-token
-    pattern: random.randint(...)
-    message: >
-      Weak randomness — random.randint used for security-sensitive token.
-      Use secrets.token_hex() or secrets.randbelow() instead.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-330"]
-      owasp: ["A02:2021 - Cryptographic Failures"]
-
-  # --- Dangerous Eval (CWE-95) ---
-  - id: dangerous-eval
-    pattern: eval($EXPR)
-    message: >
-      Dangerous eval() on potentially untrusted input. Use ast.literal_eval()
-      for safe expression evaluation.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-95"]
-      owasp: ["A03:2021 - Injection"]
-""")
+        # Rules are now a first-class artifact laid down by user-data at
+        # boot time (infra/vuln-labs/semgrep-rules.yaml and
+        # serverless-rules.yaml in this repo). We only regenerate the
+        # local copy from a sibling canonical file if one exists next to
+        # scan-server.py — otherwise we honor the boot-laid file.
+        _canonical = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(rules_file))
+        if os.path.isfile(_canonical) and os.path.abspath(_canonical) != os.path.abspath(rules_file):
+            with open(_canonical) as _src, open(rules_file, "w") as rf:
+                rf.write(_src.read())
+        elif not os.path.isfile(rules_file):
+            raise FileNotFoundError(
+                f"rules file {rules_file} is missing and no canonical sibling found; "
+                "user-data must lay down the rules at boot (see infra/vuln-labs/{semgrep,serverless}-rules.yaml)"
+            )
 
         # Use local rules + memory limits for small EC2 instances
         result = subprocess.run(
@@ -406,6 +220,11 @@ def run_semgrep():
                     "start_line": r.get("start", {}).get("line"),
                     "end_line": r.get("end", {}).get("line"),
                     "metadata": r.get("extra", {}).get("metadata", {}),
+                    "code_fingerprint": _code_fingerprint(
+                        r.get("path"),
+                        r.get("start", {}).get("line"),
+                        r.get("end", {}).get("line"),
+                    ),
                 }
             )
 
@@ -745,337 +564,20 @@ def run_serverless_semgrep():
     try:
         # Write serverless-specific rules (HCL for IaC + Python for Lambda code)
         rules_file = os.path.join(RESULTS_DIR, "serverless-rules.yaml")
-        with open(rules_file, "w") as rf:
-            rf.write("""rules:
-  # =========================================================================
-  # HCL Rules — Terraform Lambda misconfigurations
-  # =========================================================================
-
-  # FINDING 1: Lambda with no VPC configuration
-  - id: lambda-no-vpc-config
-    patterns:
-      - pattern: |
-          resource "aws_lambda_function" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_lambda_function" $NAME {
-            ...
-            vpc_config {
-              ...
-            }
-            ...
-          }
-    message: >
-      Lambda function has no VPC configuration. Attach to a VPC for network isolation.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-284"]
-      owasp: ["A01:2021 - Broken Access Control"]
-
-  # FINDING 2: Lambda with no dead letter queue
-  - id: lambda-no-dlq
-    patterns:
-      - pattern: |
-          resource "aws_lambda_function" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_lambda_function" $NAME {
-            ...
-            dead_letter_config {
-              ...
-            }
-            ...
-          }
-    message: >
-      Lambda function has no dead letter queue configured. Failed events will be lost.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-392"]
-      owasp: ["A05:2021 - Security Misconfiguration"]
-
-  # FINDING 3: Hardcoded secrets in Lambda environment variables
-  - id: lambda-hardcoded-env-secret
-    patterns:
-      - pattern-either:
-          - pattern: |
-              environment {
-                variables = {
-                  ...
-                  DB_PASSWORD = "..."
-                  ...
-                }
-              }
-          - pattern: |
-              environment {
-                variables = {
-                  ...
-                  API_KEY = "..."
-                  ...
-                }
-              }
-    message: >
-      Hardcoded secret in Lambda environment variables. Use AWS Secrets Manager or SSM Parameter Store.
-    languages: [hcl]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-798"]
-      owasp: ["A07:2021 - Identification and Authentication Failures"]
-
-  # FINDING 4: Lambda with no X-Ray tracing
-  - id: lambda-no-tracing
-    patterns:
-      - pattern: |
-          resource "aws_lambda_function" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_lambda_function" $NAME {
-            ...
-            tracing_config {
-              ...
-            }
-            ...
-          }
-    message: >
-      Lambda function has no X-Ray tracing enabled. Enable tracing for observability.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-778"]
-      owasp: ["A09:2021 - Security Logging and Monitoring Failures"]
-
-  # FINDING 5: Lambda with excessive timeout
-  - id: lambda-excessive-timeout
-    pattern: |
-      resource "aws_lambda_function" $NAME {
-        ...
-        timeout = 900
-        ...
-      }
-    message: >
-      Lambda function has maximum timeout (900s). Use a reasonable timeout value.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-400"]
-      owasp: ["A05:2021 - Security Misconfiguration"]
-
-  # FINDING 6: Lambda with no reserved concurrency limit
-  - id: lambda-no-concurrency-limit
-    patterns:
-      - pattern: |
-          resource "aws_lambda_function" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_lambda_function" $NAME {
-            ...
-            reserved_concurrent_executions = $VAL
-            ...
-          }
-    message: >
-      Lambda function has no reserved concurrency limit. Set a limit to prevent runaway invocations.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-770"]
-      owasp: ["A05:2021 - Security Misconfiguration"]
-
-  # FINDING 7: IAM role with overly permissive assume role (Principal: *)
-  - id: lambda-role-wildcard-assume
-    pattern: |
-      Principal = { AWS = "*" }
-    message: >
-      IAM role allows any AWS principal to assume it. Restrict to lambda.amazonaws.com service.
-    languages: [hcl]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-269"]
-      owasp: ["A01:2021 - Broken Access Control"]
-
-  # FINDINGS 8 & 9: IAM policy with wildcard Action and Resource
-  - id: lambda-policy-wildcard
-    pattern-either:
-      - pattern: Action = "*"
-      - pattern: Resource = "*"
-    message: >
-      IAM policy uses wildcard Action or Resource. Scope to least-privilege permissions.
-    languages: [hcl]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-269"]
-      owasp: ["A01:2021 - Broken Access Control"]
-
-  # FINDING 10: Lambda Function URL with no authentication
-  - id: lambda-public-url-no-auth
-    pattern: |
-      resource "aws_lambda_function_url" $NAME {
-        ...
-        authorization_type = "NONE"
-        ...
-      }
-    message: >
-      Lambda Function URL has no authentication. Set authorization_type to AWS_IAM.
-    languages: [hcl]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-306"]
-      owasp: ["A07:2021 - Identification and Authentication Failures"]
-
-  # FINDING 11: CloudWatch Log Group with no KMS encryption
-  - id: lambda-logs-no-encryption
-    patterns:
-      - pattern: |
-          resource "aws_cloudwatch_log_group" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_cloudwatch_log_group" $NAME {
-            ...
-            kms_key_id = $VAL
-            ...
-          }
-    message: >
-      CloudWatch Log Group has no KMS encryption. Add kms_key_id for encryption at rest.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-311"]
-      owasp: ["A02:2021 - Cryptographic Failures"]
-
-  # FINDING 12: CloudWatch Log Group with no retention period
-  - id: lambda-logs-no-retention
-    patterns:
-      - pattern: |
-          resource "aws_cloudwatch_log_group" $NAME {
-            ...
-          }
-      - pattern-not: |
-          resource "aws_cloudwatch_log_group" $NAME {
-            ...
-            retention_in_days = $VAL
-            ...
-          }
-    message: >
-      CloudWatch Log Group has no retention period. Set retention_in_days to avoid unbounded storage.
-    languages: [hcl]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-779"]
-      owasp: ["A09:2021 - Security Logging and Monitoring Failures"]
-
-  # =========================================================================
-  # Python Rules — Lambda code vulnerabilities
-  # =========================================================================
-
-  # Lambda hardcoded credentials
-  - id: serverless-hardcoded-secret
-    patterns:
-      - pattern-either:
-          - pattern: AWS_ACCESS_KEY = "..."
-          - pattern: AWS_SECRET_KEY = "..."
-          - pattern: THIRD_PARTY_API_KEY = "..."
-    message: >
-      Hardcoded credential in Lambda source code. Use environment variables or Secrets Manager.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-798"]
-      owasp: ["A07:2021 - Identification and Authentication Failures"]
-
-  # Lambda logging sensitive event data
-  - id: serverless-log-sensitive-data
-    pattern: logger.info(f"...{json.dumps($EVENT)}...")
-    message: >
-      Logging full event payload which may contain sensitive data. Redact PII before logging.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-532"]
-      owasp: ["A09:2021 - Security Logging and Monitoring Failures"]
-
-  # Lambda bare except
-  - id: serverless-broad-exception
-    pattern: |
-      except:
-        ...
-    message: >
-      Bare except clause catches all exceptions including SystemExit and KeyboardInterrupt.
-      Catch specific exceptions instead.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-396"]
-      owasp: ["A05:2021 - Security Misconfiguration"]
-
-  # Lambda PartiQL injection
-  - id: serverless-sql-injection
-    patterns:
-      - pattern-either:
-          - pattern: $CLIENT.execute_statement(Statement=f"...{$VAR}...")
-          - pattern: |
-              $QUERY = f"...{$VAR}..."
-              ...
-              $CLIENT.execute_statement(Statement=$QUERY)
-    message: >
-      PartiQL injection via f-string. Use parameterized queries with Parameters argument.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-89"]
-      owasp: ["A03:2021 - Injection"]
-
-  # Lambda SSRF
-  - id: serverless-ssrf
-    pattern: requests.get($URL)
-    message: >
-      SSRF — user-controlled URL passed to requests.get in Lambda handler.
-      Validate against an allowlist of permitted URLs.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-918"]
-      owasp: ["A10:2021 - Server-Side Request Forgery"]
-
-  # Lambda insecure deserialization
-  - id: serverless-insecure-deserialization
-    pattern: pickle.loads(...)
-    message: >
-      Insecure deserialization via pickle.loads on user-supplied Lambda event data.
-      Use json.loads or a safe format.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-502"]
-      owasp: ["A08:2021 - Software and Data Integrity Failures"]
-
-  # Lambda command injection
-  - id: serverless-command-injection
-    pattern: os.system("..." + $VAR)
-    message: >
-      Command injection via os.system with concatenated user input in Lambda handler.
-      Use subprocess with a list of arguments.
-    languages: [python]
-    severity: ERROR
-    metadata:
-      cwe: ["CWE-78"]
-      owasp: ["A03:2021 - Injection"]
-
-  # Lambda weak random
-  - id: serverless-weak-random
-    pattern: random.randint(...)
-    message: >
-      Weak randomness in Lambda handler. Use secrets module for security tokens.
-    languages: [python]
-    severity: WARNING
-    metadata:
-      cwe: ["CWE-330"]
-      owasp: ["A02:2021 - Cryptographic Failures"]
-""")
+        # Rules are now a first-class artifact laid down by user-data at
+        # boot time (infra/vuln-labs/semgrep-rules.yaml and
+        # serverless-rules.yaml in this repo). We only regenerate the
+        # local copy from a sibling canonical file if one exists next to
+        # scan-server.py — otherwise we honor the boot-laid file.
+        _canonical = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(rules_file))
+        if os.path.isfile(_canonical) and os.path.abspath(_canonical) != os.path.abspath(rules_file):
+            with open(_canonical) as _src, open(rules_file, "w") as rf:
+                rf.write(_src.read())
+        elif not os.path.isfile(rules_file):
+            raise FileNotFoundError(
+                f"rules file {rules_file} is missing and no canonical sibling found; "
+                "user-data must lay down the rules at boot (see infra/vuln-labs/{semgrep,serverless}-rules.yaml)"
+            )
 
         # Scan both .tf and .py files in the serverless lab directory
         result = subprocess.run(
@@ -1132,6 +634,11 @@ def run_serverless_semgrep():
                     "start_line": r.get("start", {}).get("line"),
                     "end_line": r.get("end", {}).get("line"),
                     "metadata": r.get("extra", {}).get("metadata", {}),
+                    "code_fingerprint": _code_fingerprint(
+                        r.get("path"),
+                        r.get("start", {}).get("line"),
+                        r.get("end", {}).get("line"),
+                    ),
                 }
             )
 
