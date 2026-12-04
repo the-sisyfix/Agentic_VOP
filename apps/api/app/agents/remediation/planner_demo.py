@@ -36,6 +36,7 @@ from ..llm import invoke_structured_with_retry
 from ..trace_demo import emit_trace_demo
 from .classifier import classify_finding
 from .confidence import compute_confidence, compute_confidence_agentic
+from ..fixer.strategies.base import strip_batch_marker
 from .planner import (
     _agent_validation_metadata,
     _extract_iac_context,
@@ -157,8 +158,9 @@ def run_demo_remediation(
 
     planned = persisted = failed = 0
 
-    # --- Per-file batching ---
-    # Per-finding packaging — one package per finding, always.
+    # --- Packaging ---
+    # One package per finding, always: each issue is planned, fixed and
+    # judged on its own.
     file_groups = {f"__singleton__:{iss['id']}": [iss] for iss in issues}
     mode_label = "👤 HITL mode" if hitl else "🤖 Auto-demo"
     emit_trace_demo(
@@ -232,7 +234,12 @@ def run_demo_remediation(
             )
             batch_label = None
 
-        val_issues = validate_package(pkg, primary_issue=primary, family=family)
+        val_issues = validate_package(
+            pkg,
+            primary_issue=primary,
+            family=family,
+            ground_truth=_edit_ground_truth(pkg, run_id, primary.get("source") or ""),
+        )
         return {
             "status": "ok",
             "pkg": pkg,
@@ -366,6 +373,34 @@ def run_demo_remediation(
 _SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0, "": 0}
 
 
+def _edit_ground_truth(pkg: Any, run_id: str, source: str = "") -> dict[str, str] | None:
+    """Current content of the files the plan's structured edits target (read-only).
+
+    Lets the validators check each #EDIT_FILE against the file SA-4 will edit.
+    None when there is nothing to check or the files cannot be read.
+    """
+    from .agent_v2 import _fix_target_instance  # noqa: PLC0415
+    from .plan_validators import edit_target_paths  # noqa: PLC0415
+    from .tools.budget import AgentBudget  # noqa: PLC0415
+    from .tools.file_fetch import fetch_file  # noqa: PLC0415
+
+    try:
+        paths = sorted(edit_target_paths(pkg))[:3]
+    except Exception:  # noqa: BLE001
+        return None
+    out: dict[str, str] = {}
+    for path in paths:
+        try:
+            r = fetch_file(
+                path, AgentBudget(), target_instance_id=_fix_target_instance(source), run_id=run_id
+            )
+        except Exception:  # noqa: BLE001, S112 — unreadable file: nothing to check against
+            continue
+        if r.get("exists") and not r.get("truncated"):
+            out[path] = r.get("content") or ""
+    return out or None
+
+
 def _file_key_for(issue: dict, raw: dict | None) -> str:
     """Return the file path this issue targets. Empty string when unattributable
     (findings without a file path fall through as their own group, one per issue,
@@ -487,9 +522,12 @@ def _plan_and_enrich_batch(
             "remediation_suggestion": r.get("remediation_suggestion"),
             # Include raw finding line-range hint if scanner provided one
             "raw_hint": {
-                "check_id": (raw_for(r) or {}).get("check_id"),
-                "start_line": (raw_for(r) or {}).get("start", {}).get("line"),
-                "end_line": (raw_for(r) or {}).get("end", {}).get("line"),
+                "check_id": (raw_for(r) or {}).get("check_id") or (raw_for(r) or {}).get("rule_id"),
+                # semgrep JSON nests start/end; the scan server flattens them.
+                "start_line": ((raw_for(r) or {}).get("start") or {}).get("line")
+                or (raw_for(r) or {}).get("start_line"),
+                "end_line": ((raw_for(r) or {}).get("end") or {}).get("line")
+                or (raw_for(r) or {}).get("end_line"),
             },
         }
         for r in related
@@ -801,10 +839,18 @@ def _plan_and_enrich(
         # Execution context — same injection as the agentic path. Tells the
         # generic prompt whether this is a container-image fix, host fix, or IaC.
         source = (issue.get("source") or "").lower()
-        if "trivy-image" in source or "snyk-container" in source or "grype-image" in source:
-            from .agent_v2 import container_image_execution_context  # noqa: PLC0415
+        # Same context builder as the agentic path, fed the same resolved
+        # paths, so the fallback plan is held to the same rules.
+        from .agent_v2 import execution_context_for  # noqa: PLC0415
+        from .planner import image_build_paths  # noqa: PLC0415
 
-            payload["execution_context"] = container_image_execution_context(issue)
+        _ctx_issue = {**issue, **_extract_iac_context(issue, raw)}
+        _paths = image_build_paths(sb_pub, issue.get("source"))
+        if _paths:
+            _ctx_issue["file_path"], _ctx_issue["working_directory"] = _paths
+        _shared_ctx = execution_context_for(_ctx_issue)
+        if _shared_ctx is not None:
+            payload["execution_context"] = _shared_ctx
         elif "trivy-os" in source or "tenable" in source or "qualys" in source:
             # Detect OS family: AL2/RHEL use yum, Ubuntu/Debian use apt.
             # Signal comes from the source name (trivy-os-al2 → yum) or
@@ -986,7 +1032,7 @@ def _persist_to_demo(
         "finding": pkg.finding,
         "root_cause": pkg.root_cause,
         "impact": pkg.impact,
-        "pathways": [p.model_dump(mode="json") for p in pkg.pathways],
+        "pathways": [strip_batch_marker(p.model_dump(mode="json")) for p in pkg.pathways],
         "recommended_pathway_index": pkg.recommended_pathway_index,
         "approval_required": pkg.approval_required or "single_approver",
         "status": "awaiting_approval",

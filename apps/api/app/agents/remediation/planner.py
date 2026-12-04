@@ -407,6 +407,46 @@ _SAST_SOURCE_PREFIXES = (
 )
 
 
+def _is_image_source(source: str | None) -> bool:
+    """Container-image scanners: the target is an image, fixed via its Dockerfile."""
+    s = (source or "").lower()
+    return "trivy-image" in s or "snyk-container" in s or "grype-image" in s
+
+
+def image_build_paths(sb, source: str | None) -> tuple[str, str] | None:
+    """(dockerfile_path, build_directory) for an image scanner, from connection_registry.
+
+    The same registry metadata SA-4's orchestrator uses, so SA-3 plans against
+    the Dockerfile SA-4 will edit. None when the registry has no path
+    (read-only; never raises).
+    """
+    if not _is_image_source(source) or sb is None:
+        return None
+    try:
+        row = (
+            sb.table("connection_registry")
+            .select("metadata")
+            .eq("tool", source)
+            .single()
+            .execute()
+            .data
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    meta = (row or {}).get("metadata") or {}
+    dockerfile = meta.get("dockerfile_path")
+    if not dockerfile:
+        return None
+    return dockerfile, meta.get("build_directory") or dockerfile.rsplit("/", 1)[0]
+
+
+def _strip_batch_marker(pathway: dict) -> dict:
+    """See fixer.strategies.base.strip_batch_marker (imported lazily: no import cycle)."""
+    from ..fixer.strategies.base import strip_batch_marker  # noqa: PLC0415
+
+    return strip_batch_marker(pathway)
+
+
 def _extract_iac_context(issue: dict, raw: dict | None) -> dict:
     """Return {file_path, working_directory, resource_name, scanner_type}.
 
@@ -436,12 +476,8 @@ def _extract_iac_context(issue: dict, raw: dict | None) -> dict:
     # contaminates SA-3's output. Clear it — the real Dockerfile path comes
     # from connection_registry.metadata (resolved by the orchestrator and
     # injected via execution_context).
-    source_lower = (issue.get("source") or "").lower()
-    if (
-        "trivy-image" in source_lower
-        or "snyk-container" in source_lower
-        or "grype-image" in source_lower
-    ):
+    is_image = _is_image_source(issue.get("source"))
+    if is_image:
         file_path = None
 
     # Translate raw-finding path to env2's real filesystem layout, if a
@@ -514,10 +550,23 @@ def _extract_iac_context(issue: dict, raw: dict | None) -> dict:
         or identity.get("resource")
     )
 
+    if is_image:
+        # The resource is the image, named by the scan target ("img:tag (os)").
+        # Trivy reports language packages under targets like "Python"; those
+        # name no image, so leave it unset rather than use the package name.
+        from ..fixer.strategies.rescan_builder import image_ref_from_target  # noqa: PLC0415
+
+        resource_name = image_ref_from_target(
+            raw.get("Target") or raw.get("target") or identity.get("name")
+        )
+
     # scanner_type — lexical hint from source name (SA3 verifies)
     source = (issue.get("source") or "").lower()
     scanner_type: str | None = None
-    if any(source.startswith(p) for p in _IAC_SOURCE_PREFIXES):
+    if is_image:
+        # A container image, fixed by rebuilding it: not an IaC plan/apply.
+        scanner_type = "container_image"
+    elif any(source.startswith(p) for p in _IAC_SOURCE_PREFIXES):
         scanner_type = "iac"
     elif any(source.startswith(p) for p in _SCA_SOURCE_PREFIXES):
         scanner_type = "sca"
@@ -722,6 +771,10 @@ def plan_remediation(
             # vs direct-cloud fix shape. Preserves original issue for downstream
             # persistence code.
             agent_issue = {**issue, **_extract_iac_context(issue, raw)}
+            # Image findings: plan against the Dockerfile SA-4 will edit.
+            _paths = image_build_paths(sb, issue.get("source"))
+            if _paths:
+                agent_issue["file_path"], agent_issue["working_directory"] = _paths
             agent_result = run_agentic_planner(
                 issue=agent_issue,
                 asset=asset,
@@ -885,7 +938,7 @@ def persist_package(
         "finding": pkg.finding,
         "root_cause": pkg.root_cause,
         "impact": pkg.impact,
-        "pathways": [p.model_dump(mode="json") for p in pkg.pathways],
+        "pathways": [_strip_batch_marker(p.model_dump(mode="json")) for p in pkg.pathways],
         "recommended_pathway_index": pkg.recommended_pathway_index,
         "approval_required": pkg.approval_required or "single_approver",
         "status": initial_status,

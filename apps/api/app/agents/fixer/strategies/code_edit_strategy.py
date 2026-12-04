@@ -692,9 +692,18 @@ class CodeEditStrategy(BaseFixStrategy):
                 _issue = ctx.issue or {}
                 _source = _issue.get("source") or ""
                 if rescan_builder.is_supported(_source):
+                    if authoritative_ran:
+                        # SA-4's re-scan judges the finding(s) from the finding,
+                        # not from SA-3's command: a second one is the same verdict.
+                        self._emit(
+                            ctx,
+                            "MESSAGE",
+                            "   ⏭ Already judged by SA-4's authoritative re-scan above",
+                        )
+                        continue
                     authoritative_ran = True
-                    results.append(
-                        self._run_authoritative_rescan(
+                    results.extend(
+                        self._run_authoritative_rescans(
                             ctx=ctx,
                             executor=executor,
                             test_name=test_name,
@@ -843,8 +852,8 @@ class CodeEditStrategy(BaseFixStrategy):
                 "MESSAGE",
                 "→ No scanner re-scan in the package tests — SA-4 adds the authoritative re-scan",
             )
-            results.append(
-                self._run_authoritative_rescan(
+            results.extend(
+                self._run_authoritative_rescans(
                     ctx=ctx,
                     executor=executor,
                     test_name="Authoritative re-scan (added by SA-4)",

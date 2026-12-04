@@ -117,6 +117,9 @@ class ValidationResult(BaseModel):
     # True when the verdict is about this one finding (its code fingerprint),
     # not every match of the rule. Reporting then credits only this finding.
     instance_scoped: bool = False
+    # For a package covering several findings: the issue this per-finding
+    # verdict is about. None means the package's primary issue.
+    judged_issue_id: int | None = None
     # A gate the fix must pass regardless of the re-scan (e.g. the edit must
     # not introduce undefined names). A failed blocking test rolls back even
     # when the scanner re-scan passed.
@@ -227,6 +230,18 @@ class FixContext(BaseModel):
     scan_match_lines: list[int] | None = None
     # finding_identity cache key (scan run | file | rule) for this finding.
     scan_identity_key: str | None = None
+    # A package covering several findings of one rule in one file: each
+    # covered finding's identity, as {"issue_id", "fingerprint", "line"}
+    # (fingerprint stamped by the scan or recorded earlier; line reported by
+    # the scan). Set by the orchestrator; None for a single-finding package.
+    covered_findings: list[dict[str, Any]] | None = None
+    # Set from the baseline when every covered finding was identified:
+    # issue_id -> fingerprint the post-edit re-scan must no longer find.
+    rescan_instances: dict[int, str] | None = None
+    # Fingerprints of every match of the rule just before the edit. A match
+    # after the edit whose code is not among them was written by the edit
+    # (new, or a rewrite that still matches), so nothing can be credited.
+    rescan_baseline_fps: list[str] | None = None
 
     # Target environment
     environment: Literal["sandbox", "production"] = "sandbox"

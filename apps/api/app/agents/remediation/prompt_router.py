@@ -36,6 +36,7 @@ from __future__ import annotations
 # _canonical_source() logic. Without this, `trivy-image-ec2` and `trivy-image`
 # would need separate prompts.
 _DEPLOYMENT_SUFFIXES = ("-ec2", "-on-prem", "-onprem", "-cloud", "-cspm", "-saas")
+_IMAGE_SOURCE_PREFIXES = ("trivy-image", "grype-image", "snyk-container")
 
 
 def _slug(source: str | None) -> str:
@@ -52,28 +53,44 @@ def _slug(source: str | None) -> str:
 # =============================================================================
 # Prompt lookup
 # =============================================================================
-def _query_prompt(sb, agent: str, version: str | None = None) -> dict | None:
+_QUERY_ATTEMPTS = 2  # one retry: a brief DB/network error must not change which prompt is used
+_RETRY_DELAY_S = 0.5
+
+
+def _query_prompt(
+    sb, agent: str, version: str | None = None, errors: list[str] | None = None
+) -> dict | None:
     """Query prompt_db for an active row matching agent (+ optional version).
 
     Returns the single row or None. Never raises — supabase errors surface
-    as None so the caller can fall through to the next candidate.
+    as None so the caller can fall through to the next candidate. A failed
+    read is retried once; if it still fails, the error is appended to
+    `errors` so the caller can report it instead of "no prompt found".
     """
+    import time  # noqa: PLC0415
+
     if not agent:
         return None
-    try:
-        q = (
-            sb.table("prompt_db")
-            .select("agent,version,model,prompt_text,parameters")
-            .eq("agent", agent)
-            .eq("is_active", True)
-        )
-        if version:
-            q = q.eq("version", version)
-        resp = q.limit(1).execute()
-        rows = resp.data or []
-        return rows[0] if rows else None
-    except Exception:  # noqa: BLE001
-        return None
+    for attempt in range(_QUERY_ATTEMPTS):
+        try:
+            q = (
+                sb.table("prompt_db")
+                .select("agent,version,model,prompt_text,parameters")
+                .eq("agent", agent)
+                .eq("is_active", True)
+            )
+            if version:
+                q = q.eq("version", version)
+            resp = q.limit(1).execute()
+            rows = resp.data or []
+            return rows[0] if rows else None
+        except Exception as e:  # noqa: BLE001
+            if attempt + 1 < _QUERY_ATTEMPTS:
+                time.sleep(_RETRY_DELAY_S)
+                continue
+            if errors is not None:
+                errors.append(f"{agent}: {type(e).__name__}: {str(e)[:150]}")
+    return None
 
 
 def load_sa3_prompt(
@@ -110,16 +127,28 @@ def load_sa3_prompt(
         candidates.append((f"sub-agent-3-{src}-{fam}", version_hint))
     if src:
         candidates.append((f"sub-agent-3-{src}", version_hint))
-    if fam:
+    # Family prompts are written for the family's usual target (a dependency
+    # manifest, application source). A container-image finding is fixed in
+    # the image build instead, so it gets a source-specific prompt or the
+    # generic one (with the container execution context), never another
+    # target's family prompt.
+    if fam and not src.startswith(_IMAGE_SOURCE_PREFIXES):
         candidates.append((f"sub-agent-3-{fam}", version_hint))
     # Generic fallback — never break current behavior
     candidates.append(("sub-agent-3", default_version))
 
+    errors: list[str] = []
     for agent_name, version in candidates:
-        row = _query_prompt(sb, agent_name, version)
+        row = _query_prompt(sb, agent_name, version, errors)
         if row:
             return row
-
+        if errors:
+            # A failed read is not the same as the prompt being absent: falling
+            # through would silently pick a less specific prompt.
+            raise RuntimeError(
+                f"SA-3 prompt router: prompt_db could not be read for source={source!r} "
+                f"family={family!r} (after a retry): {errors[-1]}"
+            )
     raise RuntimeError(
         f"SA-3 prompt router: no prompt found for source={source!r} family={family!r}. "
         "Tried "

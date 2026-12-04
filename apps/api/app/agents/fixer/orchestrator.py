@@ -440,8 +440,8 @@ def _run_fixer_locked(
     #     findings (e.g. prepends `settings.fixer_env2_path_prefix` to
     #     `vuln-java-image:latest` producing `/opt/vuln-labs/cspm-lab/vuln-java-image:latest`,
     #     a fake path that fails ImageStrategy's pre-flight `test -f`). Override with
-    #     the real Dockerfile path, or clear to None so ImageStrategy uses its
-    #     _DEFAULT_DOCKERFILE fallback.
+    #     the real Dockerfile path, or clear to None so ImageStrategy's
+    #     pre-flight refuses (never another lab's Dockerfile).
     #
     #     Sibling image scanners (grype-image, snyk-container) get the same treatment
     #     — category-based, not rule-specific.
@@ -472,12 +472,14 @@ def _run_fixer_locked(
                     reg_meta.get("build_directory") or reg_meta["dockerfile_path"].rsplit("/", 1)[0]
                 )
             else:
-                # Registry lookup succeeded but no dockerfile_path — clear the
-                # mangled path so ImageStrategy falls back to its _DEFAULT_DOCKERFILE.
+                # No dockerfile_path registered: clear the mangled path so
+                # ImageStrategy's pre-flight refuses instead of guessing.
                 iac_ctx["file_path"] = None
+                iac_ctx["working_directory"] = None
         except Exception:  # noqa: BLE001
-            # Registry lookup failed entirely — same fallback, clear mangled path.
+            # Registry lookup failed entirely: same, refuse rather than guess.
             iac_ctx["file_path"] = None
+            iac_ctx["working_directory"] = None
         # Also set resource_name to the image ref from raw target (e.g. "vuln-java-image:latest")
         if not iac_ctx.get("resource_name") and raw:
             target = raw.get("target") or raw.get("Target") or ""
@@ -571,6 +573,7 @@ def _run_fixer_locked(
         scan_finding_line=scan_ctx.line if scan_ctx else None,
         scan_match_lines=list(scan_ctx.scan_lines) if scan_ctx else None,
         scan_identity_key=scan_ctx.key if scan_ctx else None,
+        covered_findings=_covered_identities(sb, pathway, issue_row, raw, scan_ctx),
         environment=environment,  # type: ignore[arg-type]
         target_instance_id=target_instance_id,
         aws_region=cfg.aws_region,
@@ -599,7 +602,7 @@ def _run_fixer_locked(
         # otherwise) then finalize as failed so the row transitions cleanly.
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         outcome = StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             rollback_results=rollback,
             error_message=f"watchdog timeout: {str(e)[:400]}",
         )
@@ -616,7 +619,7 @@ def _run_fixer_locked(
     except RunCancelledError as e:
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         outcome = StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             rollback_results=rollback,
             error_message=f"cancelled by operator: {str(e)[:400]}",
         )
@@ -873,11 +876,20 @@ def _run_lifecycle(
                 "The post-edit re-scan must show THIS finding gone; other matches of "
                 "the rule are separate findings."
                 if baseline.instance
-                else "The post-edit re-scan must show the rule gone."
+                else (
+                    f"The post-edit re-scan judges each of the {len(baseline.instances)} "
+                    "covered finding(s) on its own code; fixed ones are kept and credited."
+                    if baseline.instances
+                    else "The post-edit re-scan must show the rule gone."
+                )
             ),
         )
         if baseline.instance:
             ctx = ctx.model_copy(update={"rescan_instance": baseline.instance})
+        if baseline.instances:
+            ctx = ctx.model_copy(update={"rescan_instances": dict(baseline.instances)})
+        if baseline.baseline_fps is not None and (baseline.instance or baseline.instances):
+            ctx = ctx.model_copy(update={"rescan_baseline_fps": list(baseline.baseline_fps)})
         if baseline.snapshot and ctx.scan_identity_key:
             # The target was proven to be in the scanned state: remember every
             # finding's fingerprint so sibling runs can recognise their code
@@ -937,7 +949,7 @@ def _run_lifecycle(
         # Terminal — try rollback
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         return StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             step_results=[],
             rollback_results=rollback,
             backup_reference=backup.backup_reference,
@@ -1004,7 +1016,7 @@ def _run_lifecycle(
             # Pre-apply failure — fix was never committed. Rollback is safe.
             rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
             return StrategyOutcome(
-                status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+                status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
                 step_results=step_results,
                 rollback_results=rollback,
                 backup_reference=backup.backup_reference,
@@ -1024,7 +1036,7 @@ def _run_lifecycle(
     except Exception as e:  # noqa: BLE001
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         return StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             step_results=step_results,
             rollback_results=rollback,
             backup_reference=backup.backup_reference,
@@ -1060,7 +1072,7 @@ def _run_lifecycle(
         )
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         return StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             step_results=step_results,
             validation_results=validation_results,
             rollback_results=rollback,
@@ -1093,7 +1105,7 @@ def _run_lifecycle(
         # Complete re-scan failure — rollback
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         return StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             step_results=step_results,
             validation_results=validation_results,
             rollback_results=rollback,
@@ -1116,8 +1128,8 @@ def _run_lifecycle(
             "sub-agent-4",
             "MESSAGE",
             f"🟡 Mixed outcome — {len(passed_rescans)} finding(s) fixed, "
-            f"{len(failed_rescans)} finding(s) rolled back. "
-            f"File kept as-is (good edits preserved). "
+            f"{len(failed_rescans)} still open. "
+            f"File kept (the verified fixes stay); the open ones are reported as not fixed. "
             f"First unfixed: {failed_rescans[0].test_name}",
         )
         return StrategyOutcome(
@@ -1127,7 +1139,7 @@ def _run_lifecycle(
             backup_reference=backup.backup_reference,
             terraform_plan_output=plan_out,
             error_message=(
-                f"{len(passed_rescans)} finding(s) fixed, {len(failed_rescans)} rolled back. "
+                f"{len(passed_rescans)} finding(s) fixed, {len(failed_rescans)} still open. "
                 f"Unfixed re-scans: {[r.test_name for r in failed_rescans][:5]}"
             ),
         )
@@ -1150,7 +1162,7 @@ def _run_lifecycle(
             # No re-scan emitted — strict mode. Ancillary failures trigger rollback.
             rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
             return StrategyOutcome(
-                status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+                status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
                 step_results=step_results,
                 validation_results=validation_results,
                 rollback_results=rollback,
@@ -1303,7 +1315,7 @@ def _run_lifecycle(
         )
         rollback = _safe_rollback(strategy, ctx, emit_fn=emit_fn)
         return StrategyOutcome(
-            status="rolled_back" if any(r.status == "success" for r in rollback) else "failed",
+            status="rolled_back" if _rollback_succeeded(strategy, rollback) else "failed",
             step_results=step_results,
             validation_results=validation_results,
             rollback_results=rollback,
@@ -1365,6 +1377,50 @@ def _load_issue(sb: Any, issue_id: int) -> dict | None:
     resp = sb.table("issues").select("*").eq("id", issue_id).limit(1).execute()
     rows = resp.data or []
     return rows[0] if rows else None
+
+
+def _covered_identities(
+    sb, pathway: dict, issue_row: dict, raw: dict | None, scan_ctx
+) -> list[dict] | None:
+    """Identity of every finding a batched package covers (read-only). None for one finding.
+
+    Each entry is {"issue_id", "fingerprint", "line"}: the fingerprint stamped
+    by the scan or recorded by an earlier run, and the line the scan reported.
+    Missing values stay None; SA-4 then judges the whole rule rather than guess.
+    """
+    from .strategies.base import batch_covered_ids  # noqa: PLC0415
+
+    covered = batch_covered_ids(pathway)
+    if len(covered) < 2:
+        return None
+    source = issue_row.get("source") or ""
+    rule = issue_row.get("source_vuln_id") or ""
+    out: list[dict] = []
+    for iid in covered:
+        try:
+            if iid == issue_row.get("id"):
+                row, r, sc = issue_row, raw, scan_ctx
+            else:
+                row = _load_issue(sb, iid)
+                r = _load_raw_finding(sb, row.get("raw_finding_id"))
+                sc = (
+                    None
+                    if _scan_fingerprint(r)
+                    else load_scan_context(sb, row.get("raw_finding_id"), source, rule)
+                )
+            fp = _scan_fingerprint(r) or (IDENTITY_CACHE.lookup(sc.key, sc.line) if sc else None)
+            out.append({"issue_id": iid, "fingerprint": fp, "line": sc.line if sc else None})
+        except Exception:  # noqa: BLE001 — unknown identity: SA-4 judges the whole rule
+            out.append({"issue_id": iid, "fingerprint": None, "line": None})
+    return out
+
+
+def _rollback_succeeded(strategy: Any, rollback: list) -> bool:
+    """Whether the strategy's rollback restored the target (its own rule; default: any step)."""
+    rule = getattr(strategy, "rollback_succeeded", None)
+    if callable(rule):
+        return bool(rule(rollback))
+    return any(r.status == "success" for r in rollback)
 
 
 def _scan_fingerprint(raw: dict | None) -> str | None:
