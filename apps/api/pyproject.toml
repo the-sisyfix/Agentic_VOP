@@ -70,6 +70,9 @@ dependencies = [
     # readable text/markdown, preserves code blocks + headings. Uses lxml
     # (already pinned above) under the hood.
     "trafilatura>=1.12.0",
+    # Transitive via trafilatura -> justext -> lxml[html_clean]. Pinned to remediate
+    # CVE-2026-141555 (Cleaner keeps non-IE comments when comments=False); fixed in 0.4.7.
+    "lxml-html-clean>=0.4.7",
     # HITL v2 Git-native review (Phase B, side experiment) — only imported
     # when the git-review orchestrator branch runs. Existing pipelines don't
     # load it. GitHub REST/GraphQL wrapper for creating PRs, merging, closing.
