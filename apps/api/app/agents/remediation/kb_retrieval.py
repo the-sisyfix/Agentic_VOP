@@ -26,6 +26,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from ..fixer.strategies import rescan_builder
 from .kb_capture import increment_reuse_count
 
 
@@ -63,6 +64,7 @@ def retrieve_examples(
     *,
     max_examples: int = 3,
     min_confidence: int = 50,
+    source: str | None = None,
 ) -> list[KBExample]:
     """Fetch proven fixes from remediation_kb matching the current finding.
 
@@ -84,17 +86,24 @@ def retrieve_examples(
     """
     examples: list[KBExample] = []
     seen_ids: set[int] = set()
+    # For scanners SA-4 judges itself, only recipes the current fail-closed
+    # judge proved are shown to SA-3 as examples of a working fix.
+    min_judge = rescan_builder.kb_judge_requirement(source or "")
 
     # --- Pass 1: exact check_id match ---
     if check_id:
         try:
-            resp = (
+            q = (
                 sb.table("remediation_kb")
                 .select("*")
                 .eq("check_id", check_id)
                 .eq("is_active", True)
                 .gte("confidence_score", min_confidence)
-                .order("confidence_score", desc=True)
+            )
+            if min_judge is not None:
+                q = q.gte("judge_version", min_judge)
+            resp = (
+                q.order("confidence_score", desc=True)
                 .order("success_rate", desc=True)
                 .limit(max_examples)
                 .execute()
@@ -111,13 +120,17 @@ def retrieve_examples(
     remaining = max_examples - len(examples)
     if remaining > 0 and family:
         try:
-            resp = (
+            q = (
                 sb.table("remediation_kb")
                 .select("*")
                 .eq("family", family)
                 .eq("is_active", True)
                 .gte("confidence_score", min_confidence)
-                .order("confidence_score", desc=True)
+            )
+            if min_judge is not None:
+                q = q.gte("judge_version", min_judge)
+            resp = (
+                q.order("confidence_score", desc=True)
                 .order("success_rate", desc=True)
                 .limit(remaining + 5)  # fetch extra to filter out dupes
                 .execute()

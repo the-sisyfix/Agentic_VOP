@@ -36,6 +36,7 @@ from ..llm import invoke_structured_with_retry
 from ..trace_demo import emit_trace_demo
 from .classifier import classify_finding
 from .confidence import compute_confidence, compute_confidence_agentic
+from ..fixer.strategies.base import strip_batch_marker
 from .planner import (
     _agent_validation_metadata,
     _extract_iac_context,
@@ -157,8 +158,9 @@ def run_demo_remediation(
 
     planned = persisted = failed = 0
 
-    # --- Per-file batching ---
-    # Per-finding packaging — one package per finding, always.
+    # --- Packaging ---
+    # One package per finding, always: each issue is planned, fixed and
+    # judged on its own.
     file_groups = {f"__singleton__:{iss['id']}": [iss] for iss in issues}
     mode_label = "👤 HITL mode" if hitl else "🤖 Auto-demo"
     emit_trace_demo(
@@ -232,7 +234,12 @@ def run_demo_remediation(
             )
             batch_label = None
 
-        val_issues = validate_package(pkg, primary_issue=primary, family=family)
+        val_issues = validate_package(
+            pkg,
+            primary_issue=primary,
+            family=family,
+            ground_truth=_edit_ground_truth(pkg, run_id, primary.get("source") or ""),
+        )
         return {
             "status": "ok",
             "pkg": pkg,
@@ -366,6 +373,34 @@ def run_demo_remediation(
 _SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0, "": 0}
 
 
+def _edit_ground_truth(pkg: Any, run_id: str, source: str = "") -> dict[str, str] | None:
+    """Current content of the files the plan's structured edits target (read-only).
+
+    Lets the validators check each #EDIT_FILE against the file SA-4 will edit.
+    None when there is nothing to check or the files cannot be read.
+    """
+    from .agent_v2 import _fix_target_instance  # noqa: PLC0415
+    from .plan_validators import edit_target_paths  # noqa: PLC0415
+    from .tools.budget import AgentBudget  # noqa: PLC0415
+    from .tools.file_fetch import fetch_file  # noqa: PLC0415
+
+    try:
+        paths = sorted(edit_target_paths(pkg))[:3]
+    except Exception:  # noqa: BLE001
+        return None
+    out: dict[str, str] = {}
+    for path in paths:
+        try:
+            r = fetch_file(
+                path, AgentBudget(), target_instance_id=_fix_target_instance(source), run_id=run_id
+            )
+        except Exception:  # noqa: BLE001, S112 — unreadable file: nothing to check against
+            continue
+        if r.get("exists") and not r.get("truncated"):
+            out[path] = r.get("content") or ""
+    return out or None
+
+
 def _file_key_for(issue: dict, raw: dict | None) -> str:
     """Return the file path this issue targets. Empty string when unattributable
     (findings without a file path fall through as their own group, one per issue,
@@ -487,9 +522,12 @@ def _plan_and_enrich_batch(
             "remediation_suggestion": r.get("remediation_suggestion"),
             # Include raw finding line-range hint if scanner provided one
             "raw_hint": {
-                "check_id": (raw_for(r) or {}).get("check_id"),
-                "start_line": (raw_for(r) or {}).get("start", {}).get("line"),
-                "end_line": (raw_for(r) or {}).get("end", {}).get("line"),
+                "check_id": (raw_for(r) or {}).get("check_id") or (raw_for(r) or {}).get("rule_id"),
+                # semgrep JSON nests start/end; the scan server flattens them.
+                "start_line": ((raw_for(r) or {}).get("start") or {}).get("line")
+                or (raw_for(r) or {}).get("start_line"),
+                "end_line": ((raw_for(r) or {}).get("end") or {}).get("line")
+                or (raw_for(r) or {}).get("end_line"),
             },
         }
         for r in related
@@ -725,9 +763,10 @@ def _plan_and_enrich(
                         image_ref = target.split("(")[0].strip() if "(" in target else target
                         if image_ref:
                             agent_issue["resource_name"] = image_ref
-                    # Inject fix_pattern so SA3 knows the correct fix shape for this image type
-                    if reg_meta.get("fix_pattern"):
-                        agent_issue["fix_pattern"] = reg_meta["fix_pattern"]
+                    # The registry's free-text `fix_pattern` (a hand-written
+                    # per-lab recipe) is not passed to SA-3: the fix follows
+                    # from the Dockerfile and the scanner's facts. See
+                    # agent_v2.container_image_execution_context.
                 except Exception as _e:  # noqa: BLE001
                     # Registry lookup failed entirely — clear mangled path so
                     # pre-flight doesn't fail on it.
@@ -800,55 +839,18 @@ def _plan_and_enrich(
         # Execution context — same injection as the agentic path. Tells the
         # generic prompt whether this is a container-image fix, host fix, or IaC.
         source = (issue.get("source") or "").lower()
-        if "trivy-image" in source or "snyk-container" in source or "grype-image" in source:
-            payload["execution_context"] = {
-                "target_type": "container_image",
-                "fix_approach": (
-                    "Edit the Dockerfile to REMOVE the vulnerable package version pin entirely "
-                    "(e.g. change 'openssl=1.1.1f-1ubuntu2' to just 'openssl'). "
-                    "This lets apt-get install the latest available patched version at build time. "
-                    "Do NOT specify a target version — just remove the =X.Y.Z pin. "
-                    "Then rebuild with docker build --no-cache."
-                ),
-                "dockerfile_path": "/opt/vuln-labs/infra-lab/Dockerfile",
-                "build_directory": "/opt/vuln-labs/infra-lab",
-                "image_ref": "vuln-lab-image:latest",
-                "rebuild_command": "cd /opt/vuln-labs/infra-lab && docker build --no-cache -t vuln-lab-image:latest .",
-                "sed_pattern_example": "sed -i 's/<pkg>=<any_version>/<pkg>/' /opt/vuln-labs/infra-lab/Dockerfile",
-                "rescan_command": "trivy image vuln-lab-image:latest --scanners vuln --severity HIGH,CRITICAL --format json",
-                "rescan_target": "vuln-lab-image:latest (the rebuilt image, NOT ubuntu:20.04)",
-                "validation_guidance": (
-                    "IMPORTANT: The re-scan validation must check for the ABSENCE of the SPECIFIC CVE being fixed, "
-                    "NOT for zero total vulnerabilities. The image has OTHER packages with their own CVEs — "
-                    "fixing one CVE does not make the entire image vuln-free. "
-                    "Use a command like: trivy image vuln-lab-image:latest --format json 2>&1 | grep -c '<CVE_ID>' || true "
-                    "with expected='0' (zero occurrences of that specific CVE). "
-                    "Do NOT use expected='\"Vulnerabilities\": []' — that will always fail on a multi-package image."
-                ),
-                "rescan_exit_code_note": (
-                    "CRITICAL SHELL SEMANTICS: grep -c returns exit code 1 when match count is 0 "
-                    "(i.e. when the CVE is GONE — the desired outcome). This will cause the execution "
-                    "engine to treat a SUCCESSFUL fix as a failure. You MUST append '|| true' to any "
-                    "grep -c command so the exit code is always 0. The validation engine checks the "
-                    "OUTPUT value (expecting '0'), not the exit code. "
-                    "Correct:  trivy image ... --format json 2>&1 | grep -c 'CVE-xxx' || true "
-                    "Wrong:    trivy image ... --format json | grep -c 'CVE-xxx'"
-                ),
-                "remediation_steps_rules": (
-                    "Do NOT put the re-scan/validation command in remediation_steps. "
-                    "remediation_steps should contain ONLY actionable fix commands: "
-                    "backup, sed edit, docker build, verify edit (grep Dockerfile). "
-                    "The re-scan belongs EXCLUSIVELY in validation_tests with is_rescan=true."
-                ),
-                "prohibited_commands": [
-                    "sudo reboot",
-                    "apt-get install on host",
-                    "edits to /etc/ or /usr/ on host",
-                    "specifying a fixed version number in sed (just remove the pin)",
-                    "expecting zero total vulnerabilities in validation (check only the specific CVE)",
-                    "grep -c without || true (grep returns exit 1 on zero matches, which breaks execution)",
-                ],
-            }
+        # Same context builder as the agentic path, fed the same resolved
+        # paths, so the fallback plan is held to the same rules.
+        from .agent_v2 import execution_context_for  # noqa: PLC0415
+        from .planner import image_build_paths  # noqa: PLC0415
+
+        _ctx_issue = {**issue, **_extract_iac_context(issue, raw)}
+        _paths = image_build_paths(sb_pub, issue.get("source"))
+        if _paths:
+            _ctx_issue["file_path"], _ctx_issue["working_directory"] = _paths
+        _shared_ctx = execution_context_for(_ctx_issue)
+        if _shared_ctx is not None:
+            payload["execution_context"] = _shared_ctx
         elif "trivy-os" in source or "tenable" in source or "qualys" in source:
             # Detect OS family: AL2/RHEL use yum, Ubuntu/Debian use apt.
             # Signal comes from the source name (trivy-os-al2 → yum) or
@@ -1030,7 +1032,7 @@ def _persist_to_demo(
         "finding": pkg.finding,
         "root_cause": pkg.root_cause,
         "impact": pkg.impact,
-        "pathways": [p.model_dump(mode="json") for p in pkg.pathways],
+        "pathways": [strip_batch_marker(p.model_dump(mode="json")) for p in pkg.pathways],
         "recommended_pathway_index": pkg.recommended_pathway_index,
         "approval_required": pkg.approval_required or "single_approver",
         "status": "awaiting_approval",

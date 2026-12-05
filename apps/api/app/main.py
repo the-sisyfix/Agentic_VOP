@@ -1123,6 +1123,9 @@ def reset_env2_images() -> dict:
 
     reset_script = r"""#!/bin/bash
 set -e
+# A failed rebuild must fail the reset: without pipefail, `docker build | tail`
+# takes tail's exit code and a broken image would be reported as reset.
+set -o pipefail
 echo "=== Resetting Trivy Image Labs to vulnerable baseline ==="
 
 # 1. Infra Lab
@@ -1195,7 +1198,7 @@ docker images --format '{{.Repository}}:{{.Tag}}' | grep 'pre-fix' | xargs -r do
 
 # 5. Verify + scan counts
 echo "=== Verification ==="
-OPENSSL_VER=$(docker run --rm vuln-lab-image:latest dpkg -l openssl 2>/dev/null | grep openssl | awk '{print $3}')
+OPENSSL_VER=$(docker run --rm vuln-lab-image:latest dpkg -l openssl 2>/dev/null | grep openssl | awk '{print $3}' || true)
 echo "  infra-lab openssl: $OPENSSL_VER"
 
 echo ""

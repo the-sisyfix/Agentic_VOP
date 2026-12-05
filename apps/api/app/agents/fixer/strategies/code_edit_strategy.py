@@ -47,7 +47,8 @@ from ..tools.remote_exec import (
     RemoteExecError,
     RemoteExecutor,
 )
-from .base import CLOUD_DEPLOY_RE, CLOUD_RUNTIME_LOOKUP_RE, BaseFixStrategy
+from . import code_integrity, rescan_builder
+from .base import CLOUD_DEPLOY_RE, CLOUD_RUNTIME_LOOKUP_RE, BaseFixStrategy, is_text_assertion
 
 
 # Scanner CLI markers — used to detect which validation_test is the re-scan.
@@ -74,6 +75,7 @@ class CodeEditStrategy(BaseFixStrategy):
 
     name = "Code Edit (SAST)"
     strategy_key = "code_edit"
+    authoritative_baseline = True
 
     def __init__(
         self,
@@ -469,6 +471,7 @@ class CodeEditStrategy(BaseFixStrategy):
                         started_at=started,
                         finished_at=finished,
                         ssm_command_id=cmd_result.ssm_command_id,
+                        mutating=step_ok,
                     )
                 )
                 if step_ok:
@@ -592,6 +595,33 @@ class CodeEditStrategy(BaseFixStrategy):
             )
 
             if not step_ok:
+                # A failed text-search assertion (e.g. `grep -q '<new code>'`)
+                # after an edit landed says nothing reliable about the fix —
+                # such checks break on regex metacharacters and formatting. When
+                # the authoritative re-scan will judge, record it and continue.
+                # Compilers / validators / anything else still halt.
+                edit_landed = any(r.mutating and r.status == "success" for r in results)
+                if (
+                    edit_landed
+                    and self.uses_authoritative_rescan(ctx)
+                    and is_text_assertion(combined)
+                ):
+                    results[-1] = results[-1].model_copy(
+                        update={
+                            "ancillary": True,
+                            "adaptation_note": (
+                                "text-search check failed after the edit landed; "
+                                "the scanner re-scan judges the fix"
+                            ),
+                        }
+                    )
+                    self._emit(
+                        ctx,
+                        "MESSAGE",
+                        f"⚠ Step {step_num} text check failed (exit={cmd_result.exit_code}) after "
+                        "the edit landed — not fatal; the scanner re-scan judges the fix",
+                    )
+                    continue
                 self._emit(
                     ctx,
                     "ERROR",
@@ -615,7 +645,9 @@ class CodeEditStrategy(BaseFixStrategy):
         results: list[ValidationResult] = []
 
         validation_tests = ctx.pathway.get("validation_tests", [])
-        if not validation_tests:
+        builder_supported = self.uses_authoritative_rescan(ctx)
+        authoritative_ran = False
+        if not validation_tests and not builder_supported:
             self._emit(ctx, "ERROR", "❌ Validate phase: no validation_tests in package pathway")
             return results
 
@@ -639,6 +671,47 @@ class CodeEditStrategy(BaseFixStrategy):
                 "MESSAGE",
                 f"→ Test {idx}/{len(validation_tests)}: {test_name}{rescan_tag}",
             )
+
+            # ----------------------------------------------------------------
+            # Authoritative re-scan (fail-closed) — replaces SA-3's command.
+            #
+            # For scanners the rescan_builder supports (semgrep, serverless,
+            # trivy-fs, trivy-image × 4), SA-4 constructs the re-scan from
+            # the finding itself: real rule file path baked in, structured
+            # JSON output, no `|| true`, no pipe-to-grep. The parser PASSes
+            # only when the specific rule_id / CVE is actually absent from
+            # the edited target. Scanner crash, missing rules, unparseable
+            # JSON → FAIL, never silent PASS.
+            #
+            # This bypasses _looks_like_rescan's fragile command-string
+            # heuristic AND _evaluate_rescan_result's exit-code fallback,
+            # both of which silently passed on `|| true`-suffixed shells.
+            # See strategies/rescan_builder.py for the full rationale.
+            # ----------------------------------------------------------------
+            if is_rescan:
+                _issue = ctx.issue or {}
+                _source = _issue.get("source") or ""
+                if rescan_builder.is_supported(_source):
+                    if authoritative_ran:
+                        # SA-4's re-scan judges the finding(s) from the finding,
+                        # not from SA-3's command: a second one is the same verdict.
+                        self._emit(
+                            ctx,
+                            "MESSAGE",
+                            "   ⏭ Already judged by SA-4's authoritative re-scan above",
+                        )
+                        continue
+                    authoritative_ran = True
+                    results.extend(
+                        self._run_authoritative_rescans(
+                            ctx=ctx,
+                            executor=executor,
+                            test_name=test_name,
+                            emitted_command=command,
+                            emitted_expected=expected,
+                        )
+                    )
+                    continue
 
             if method != "cli":
                 self._emit(
@@ -768,6 +841,29 @@ class CodeEditStrategy(BaseFixStrategy):
                 "MESSAGE" if passed else "ERROR",
                 f"   {'✓' if passed else '✗'} {test_name}: {outcome}",
             )
+
+        # The authoritative re-scan must not depend on SA-3 having emitted a
+        # scanner-looking test. If the builder can judge this finding and no
+        # re-scan has run yet, run it now: a fix is never "validated" without
+        # the scanner re-checking the finding.
+        if builder_supported and not authoritative_ran:
+            self._emit(
+                ctx,
+                "MESSAGE",
+                "→ No scanner re-scan in the package tests — SA-4 adds the authoritative re-scan",
+            )
+            results.extend(
+                self._run_authoritative_rescans(
+                    ctx=ctx,
+                    executor=executor,
+                    test_name="Authoritative re-scan (added by SA-4)",
+                    emitted_command="",
+                    emitted_expected="",
+                )
+            )
+        integrity = self._code_integrity_check(ctx, executor)
+        if integrity is not None:
+            results.append(integrity)
 
         # Summary
         rescans = [v for v in results if v.is_rescan]
@@ -934,6 +1030,55 @@ class CodeEditStrategy(BaseFixStrategy):
         if any(v in command for v in _SCANNER_CLI_VERBS):
             return self.config.rescan_timeout_s
         return self.config.ssm_command_timeout_s
+
+    def _code_integrity_check(
+        self, ctx: FixContext, executor: RemoteExecutor
+    ) -> ValidationResult | None:
+        """Blocking gate: the edit must not introduce undefined names (Python).
+
+        Only for findings judged by the authoritative re-scan, Python files,
+        and when a pre-edit backup exists to compare against.
+        """
+        if not (
+            self.uses_authoritative_rescan(ctx)
+            and code_integrity.applies_to(ctx.file_path)
+            and ctx.backup_reference
+        ):
+            return None
+        command = code_integrity.build_command(ctx.backup_reference, ctx.file_path or "")
+        name = "Code integrity: edit introduces no undefined names"
+        self._emit(ctx, "MESSAGE", f"→ {name}")
+        safety = validate_command(command, ctx.working_directory)
+        if not safety.allowed:
+            verdict = code_integrity.IntegrityVerdict(False, f"safety blocked: {safety.reason}")
+            duration = 0
+        else:
+            try:
+                r = executor.run_command(
+                    command, working_directory=ctx.working_directory, timeout_s=60
+                )
+                verdict = code_integrity.parse(r.stdout or "", r.stderr or "", r.exit_code)
+                duration = r.duration_ms
+            except (RemoteExecError, CommandTimeoutError) as e:
+                verdict = code_integrity.IntegrityVerdict(False, f"exec error: {type(e).__name__}")
+                duration = 0
+        self._emit(
+            ctx,
+            "MESSAGE" if verdict.passed else "ERROR",
+            f"   {'✓' if verdict.passed else '✗'} {name}: {verdict.note[:300]}",
+        )
+        return ValidationResult(
+            test_name=name,
+            method="cli",
+            command=command[:300],
+            expected="no new undefined names",
+            actual=verdict.note,
+            passed=verdict.passed,
+            duration_ms=duration,
+            is_rescan=False,
+            comparison_note=verdict.note,
+            blocking=True,
+        )
 
     @staticmethod
     def _looks_like_rescan(command: str) -> bool:

@@ -209,7 +209,18 @@ class RemoteExecutor:
         status = (invocation.get("Status") or "").strip()
         stdout = invocation.get("StandardOutputContent") or ""
         stderr = invocation.get("StandardErrorContent") or ""
-        exit_code = int(invocation.get("ResponseCode") or 0)
+        # Exit 0 only for an invocation SSM reports as Success. A missing
+        # ResponseCode, or a Failed / Cancelled / Undeliverable / Terminated
+        # invocation, must never read as a successful command.
+        raw_code = invocation.get("ResponseCode")
+        try:
+            exit_code = int(raw_code) if raw_code is not None else -1
+        except (TypeError, ValueError):
+            exit_code = -1
+        if status == "Success" and raw_code is None:
+            exit_code = 0
+        if status != "Success" and exit_code == 0:
+            exit_code = -1
 
         duration_ms = int((finished_at - started_at).total_seconds() * 1000)
 
